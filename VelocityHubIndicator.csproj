@@ -1,0 +1,37 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net8.0-windows7.0</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <DisableImplicitFrameworkReferences>true</DisableImplicitFrameworkReferences>
+    <AssemblyName>VelocityHub-vX</AssemblyName>
+    <RootNamespace>VelocityHub</RootNamespace>
+    <Version>1.0.0</Version>
+    <AssemblyTitle>VelocityHub-vX</AssemblyTitle>
+    <Product>VelocityHub-vX</Product>
+    <Company>VelocityHub</Company>
+    <LangVersion>latest</LangVersion>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Nullable>disable</Nullable>
+    <QuantowerIndicatorsDir>C:\AMP Quantower\Settings\Scripts\Indicators</QuantowerIndicatorsDir>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="C:\Program Files\dotnet\shared\Microsoft.NETCore.App\10.0.13\*.dll">
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="C:\Program Files\dotnet\shared\Microsoft.WindowsDesktop.App\10.0.13\*.dll">
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="TradingPlatform.BusinessLayer">
+      <HintPath>C:\AMP Quantower\TradingPlatform\v1.146.7\bin\TradingPlatform.BusinessLayer.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+
+  <Target Name="CopyToQuantower" AfterTargets="Build">
+    <Message Importance="High" Text="Deploying to Quantower: $(QuantowerIndicatorsDir)..." />
+    <Copy SourceFiles="$(TargetPath)" DestinationFolder="$(QuantowerIndicatorsDir)" SkipUnchangedFiles="false" />
+  </Target>
+
+</Project>
