@@ -175,6 +175,11 @@ En cada ciclo de pintado (`RenderHud`):
      - **Color**:
        - Si `callRatio >= 0.5f`: `isSpike ? Color.FromArgb(255, 0, 220, 100) : AskColor`.
        - Si `callRatio < 0.5f`: `isSpike ? Color.FromArgb(255, 255, 80, 80) : BidColor`.
+4. **Visualización del Ratio Porcentual de Flujo (SPEC-018)**:
+   - En la esquina superior derecha de cada celda de opciones se renderiza con `timeFont` el porcentaje del flujo del bando dominante (Enfoque A):
+     - Si $\text{callRatio} \ge 0.5$: porcentaje de compras (`AskColor`, o `DarkGray` si es $50\%$).
+     - Si $\text{callRatio} < 0.5$: porcentaje de ventas dominantes `(1 - callRatio) * 100%` en rojo (`BidColor`).
+     - Si no hay datos: no se dibuja.
 
 ### 3.5 Lógica de Alertas Sonoras y Confluencia (`CheckAlerts`, `EvaluateAlertsFromTimer` y `PlayAlertSoundAsync`)
 El sistema de alertas opera de forma desacoplada y continua (evaluándose tanto en `OnOptionsPollTimerElapsed` cada `500ms` bajo `lock (_dataLock)` como en `RenderHud`), con soporte para reproducción asíncrona segura en `ThreadPool.QueueUserWorkItem`, detección de flanco (*edge-triggered* con rearme automático), enfriamiento configurable (`AlertCooldownSeconds`), sonido de contingencia (*fallback*) y destello visual en el HUD (`EnableHudAlertFlash`):

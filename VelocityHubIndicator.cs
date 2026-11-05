@@ -1810,10 +1810,40 @@ namespace VelocityHub
 				if (ShowOptionsRow)
 				{
 					float row2Y = hudY + rowHeight;
+
+					void DrawOptionRatio(float ratio, bool hasData, float colRightX)
+					{
+						if (!hasData)
+						{
+							return;
+						}
+						string ratioText;
+						Color ratioColor;
+						if (ratio >= 0.5f)
+						{
+							int pct = (int)Math.Round(ratio * 100f);
+							ratioText = $"{pct}%";
+							ratioColor = (pct == 50) ? Color.DarkGray : AskColor;
+						}
+						else
+						{
+							int pct = (int)Math.Round((1f - ratio) * 100f);
+							ratioText = $"{pct}%";
+							ratioColor = BidColor;
+						}
+						SizeF ratioSize = g.MeasureString(ratioText, timeFont);
+						float rX = colRightX - cellPaddingX - ratioSize.Width;
+						using (SolidBrush ratioBrush = new SolidBrush(Color.FromArgb(alpha, ratioColor)))
+						{
+							g.DrawString(ratioText, timeFont, ratioBrush, rX, row2Y + labelOffsetY);
+						}
+					}
+
 					float optCol1X = hudX + cellPaddingX;
 					g.DrawString("KINETIC /", labelFont, labelBrush, optCol1X, row2Y + labelOffsetY);
 					float kineticLabelW = g.MeasureString("KINETIC /", labelFont).Width + 2f * scale;
 					g.DrawString($"{KineticIntervalSeconds}s", timeFont, timeBrush, optCol1X + kineticLabelW, row2Y + labelOffsetY);
+					DrawOptionRatio(kineticCell.Item3, hasKineticData, hudX + colWidth);
 					using (SolidBrush kineticBrush = new SolidBrush(Color.FromArgb(alpha, kineticCell.Item2)))
 					{
 						DrawAutoFitText(g, kineticCell.Item1, valueFont, kineticBrush, optCol1X - 2f * scale, row2Y + valueOffsetY, maxValueWidth, scale);
@@ -1822,6 +1852,7 @@ namespace VelocityHub
 					g.DrawString("GEX /", labelFont, labelBrush, optCol2X, row2Y + labelOffsetY);
 					float gexLabelW = g.MeasureString("GEX /", labelFont).Width + 2f * scale;
 					g.DrawString($"{GexIntervalSeconds}s", timeFont, timeBrush, optCol2X + gexLabelW, row2Y + labelOffsetY);
+					DrawOptionRatio(gexCell.Item3, hasGexData, hudX + 2f * colWidth);
 					using (SolidBrush gexBrush = new SolidBrush(Color.FromArgb(alpha, gexCell.Item2)))
 					{
 						DrawAutoFitText(g, gexCell.Item1, valueFont, gexBrush, optCol2X - 2f * scale, row2Y + valueOffsetY, maxValueWidth, scale);
@@ -1830,6 +1861,7 @@ namespace VelocityHub
 					g.DrawString("DEX /", labelFont, labelBrush, optCol3X, row2Y + labelOffsetY);
 					float dexLabelW = g.MeasureString("DEX /", labelFont).Width + 2f * scale;
 					g.DrawString($"{DexIntervalSeconds}s", timeFont, timeBrush, optCol3X + dexLabelW, row2Y + labelOffsetY);
+					DrawOptionRatio(dexCell.Item3, hasDexData, hudX + 3f * colWidth);
 					using (SolidBrush dexBrush = new SolidBrush(Color.FromArgb(alpha, dexCell.Item2)))
 					{
 						DrawAutoFitText(g, dexCell.Item1, valueFont, dexBrush, optCol3X - 2f * scale, row2Y + valueOffsetY, maxValueWidth, scale);
@@ -1838,6 +1870,7 @@ namespace VelocityHub
 					g.DrawString("VANNA /", labelFont, labelBrush, optCol4X, row2Y + labelOffsetY);
 					float vannaLabelW = g.MeasureString("VANNA /", labelFont).Width + 2f * scale;
 					g.DrawString($"{VannaIntervalSeconds}s", timeFont, timeBrush, optCol4X + vannaLabelW, row2Y + labelOffsetY);
+					DrawOptionRatio(vannaCell.Item3, hasVannaData, hudX + hudWidth);
 					using SolidBrush vannaBrush = new SolidBrush(Color.FromArgb(alpha, vannaCell.Item2));
 					DrawAutoFitText(g, vannaCell.Item1, valueFont, vannaBrush, optCol4X - 2f * scale, row2Y + valueOffsetY, maxValueWidth, scale);
 				}
