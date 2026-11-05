@@ -17,6 +17,7 @@ namespace VelocityHub
 		private System.Windows.Forms.Timer _updateTimer;
 		private ContextMenuStrip _contextMenu;
 		private int _lastWidth = -1;
+		private int _healthTickCounter;
 		private int _lastHeight = -1;
 		private RectangleF _closeButtonRect;
 		private bool _isHoveringClose;
@@ -118,6 +119,12 @@ namespace VelocityHub
 				_updateTimer.Tick += (s, e) =>
 				{
 					if (_indicator == null || IsDisposed) return;
+					// SPEC-013: mantenimiento de salud solo cada ~2 s (antes cada 50 ms).
+					if (++_healthTickCounter >= 40)
+					{
+						_healthTickCounter = 0;
+						_indicator.EnsureIndicatorHealthy();
+					}
 					UpdateSize();
 					Opacity = Math.Min(1.0, Math.Max(0.2, _indicator.HudOpacity / 100.0));
 					Invalidate();
@@ -192,13 +199,15 @@ namespace VelocityHub
 			try
 			{
 				float scale = (float)_indicator.HudScale;
+				float footerHeight = 28f * scale;
 				int w = (int)Math.Ceiling(_indicator.HudWidth * scale);
-				int h = (int)Math.Ceiling(_indicator.ShowOptionsRow ? (_indicator.HudHeight * scale) : (_indicator.HudHeight / 2f * scale));
+				int h = (int)Math.Ceiling((_indicator.ShowOptionsRow ? (_indicator.HudHeight * scale) : (_indicator.HudHeight / 2f * scale)) + footerHeight);
 
 				w = Math.Max(120, w);
 				h = Math.Max(50, h);
 
-				_closeButtonRect = new RectangleF(w - 20f * scale, 4f * scale, 16f * scale, 16f * scale);
+				float btnSize = 22f * scale;
+				_closeButtonRect = new RectangleF(w - 26f * scale, 4f * scale, btnSize, btnSize);
 
 				if (w != _lastWidth || h != _lastHeight)
 				{
@@ -312,14 +321,35 @@ namespace VelocityHub
 
 				try
 				{
+					if (_indicator != null)
+					{
+						_indicator._isDraggingHud = true;
+					}
+					Invalidate();
+					Update();
+
 					ReleaseCapture();
 					SendMessage(Handle, WM_NCLBUTTONDOWN, HTCAPTION, 0);
 
-					_indicator.FloatingHudX = Location.X;
-					_indicator.FloatingHudY = Location.Y;
+					if (_indicator != null)
+					{
+						_indicator.FloatingHudX = Location.X;
+						_indicator.FloatingHudY = Location.Y;
+					}
 				}
 				catch
 				{
+				}
+				finally
+				{
+					if (_indicator != null)
+					{
+						_indicator._isDraggingHud = false;
+					}
+					if (!IsDisposed)
+					{
+						Invalidate();
+					}
 				}
 			}
 		}
@@ -354,10 +384,10 @@ namespace VelocityHub
 				float y = _closeButtonRect.Y;
 				float size = _closeButtonRect.Width;
 
-				Color xColor = _isHoveringClose ? Color.FromArgb(240, 255, 80, 80) : Color.FromArgb(100, 160, 160, 160);
-				using (Pen pen = new Pen(xColor, 1.5f * scale))
+				Color xColor = _isHoveringClose ? Color.FromArgb(240, 255, 80, 80) : Color.FromArgb(140, 160, 160, 160);
+				using (Pen pen = new Pen(xColor, Math.Max(1.5f, 2.0f * scale)))
 				{
-					float pad = 4f * scale;
+					float pad = 4.5f * scale;
 					g.DrawLine(pen, x + pad, y + pad, x + size - pad, y + size - pad);
 					g.DrawLine(pen, x + size - pad, y + pad, x + pad, y + size - pad);
 				}

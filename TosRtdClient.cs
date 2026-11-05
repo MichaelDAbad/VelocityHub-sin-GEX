@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 
 namespace VelocityHub
@@ -19,19 +20,31 @@ namespace VelocityHub
 
 		private static volatile bool _isConnected;
 
+		private static int _consecutiveErrors = 0;
+
+		private static DateTime _lastDataReceivedUtc = DateTime.MinValue;
+
+		private static Func<DateTime> _getLastDataUtc;
+
+		private static Func<int> _getTopicCount;
+
 		private static int _nextTopicId = 1;
 
 		private static readonly Dictionary<int, TopicInfo> _topicsById = new Dictionary<int, TopicInfo>();
 
 		private static readonly Dictionary<string, TopicInfo> _topicsByKey = new Dictionary<string, TopicInfo>();
 
-		private static readonly object _engineStateLock = new object();
+		private static readonly object _globalLock = new object();
 
 		private static ConcurrentDictionary<string, double> _sharedValues;
 
 		private static Dictionary<string, int> _topicRefCounts;
 
-		private static object _sharedSubscriptionLock;
+		private static object _crossAppLock = new object();
+
+		private static int _disconnecting;
+
+		private static volatile bool _reconnectRequested;
 
 		private static Action<string, string> _sharedSubscribeAction;
 
@@ -47,7 +60,7 @@ namespace VelocityHub
 
 		private static Func<string> _sharedSubscribeLogFunc;
 
-		private static bool _isEngineOwner = false;
+		private static bool _isCrossAppDomainEngine = false;
 
 		private static string _statusMessage = "Disconnected";
 
@@ -77,14 +90,69 @@ namespace VelocityHub
 
 		public string LastError => _sharedLastErrorFunc?.Invoke() ?? "";
 
+		public DateTime LastDataReceivedUtc => _getLastDataUtc?.Invoke() ?? _lastDataReceivedUtc;
+
+		public double SecondsSinceLastData
+		{
+			get
+			{
+				DateTime last = LastDataReceivedUtc;
+				if (last == DateTime.MinValue)
+				{
+					return -1.0;
+				}
+				return (DateTime.UtcNow - last).TotalSeconds;
+			}
+		}
+
 		public int TopicCount
 		{
 			get
 			{
-				lock (_engineStateLock)
+				if (_getTopicCount != null)
 				{
-					return _topicsById.Count;
+					try
+					{
+						int count = _getTopicCount();
+						if (count > 0)
+						{
+							return count;
+						}
+					}
+					catch
+					{
+					}
 				}
+				lock (_globalLock)
+				{
+					if (_topicsById.Count > 0)
+					{
+						return _topicsById.Count;
+					}
+				}
+				if (_crossAppLock != null && _topicRefCounts != null)
+				{
+					lock (_crossAppLock)
+					{
+						int activeCount = 0;
+						foreach (var kvp in _topicRefCounts)
+						{
+							if (kvp.Value > 0)
+							{
+								activeCount++;
+							}
+						}
+						if (activeCount > 0)
+						{
+							return activeCount;
+						}
+					}
+				}
+				if (_sharedValues != null && _sharedValues.Count > 0)
+				{
+					return _sharedValues.Count;
+				}
+				return _clientSubscribedKeys.Count;
 			}
 		}
 
@@ -105,7 +173,7 @@ namespace VelocityHub
 
 		public TosRtdClient()
 		{
-			lock (_engineStateLock)
+			lock (_globalLock)
 			{
 				if (_idleGraceTimer != null)
 				{
@@ -116,76 +184,192 @@ namespace VelocityHub
 			}
 		}
 
+		private static bool IsSharedEngineCompatible(Dictionary<string, object> d)
+		{
+			// SPEC-013: un motor publicado por otra versión/indicador puede carecer de claves o tipos.
+			try
+			{
+				return d.TryGetValue("Values", out var v) && v is ConcurrentDictionary<string, double>
+					&& d.TryGetValue("RefCounts", out var r) && r is Dictionary<string, int>
+					&& d.TryGetValue("LockObj", out var l) && l != null
+					&& d.TryGetValue("Subscribe", out var s) && s is Action<string, string>
+					&& d.TryGetValue("UnsubscribeKey", out var u) && u is Action<string>
+					&& d.TryGetValue("IsConnected", out var c) && c is Func<bool>
+					&& d.TryGetValue("Status", out var st) && st is Func<string>
+					&& d.TryGetValue("LastError", out var le) && le is Func<string>
+					&& d.TryGetValue("LoopCount", out var lc) && lc is Func<int>
+					&& d.TryGetValue("SubscribeLog", out var sl) && sl is Func<string>;
+			}
+			catch
+			{
+				return false;
+			}
+		}
+
 		public void Start()
 		{
-			lock (_engineStateLock)
+			lock (_globalLock)
 			{
 				if (_isRunning)
 				{
 					return;
 				}
-				if (AppDomain.CurrentDomain.GetData("TOS_RTD_ENGINE_DICT") is Dictionary<string, object> sharedEngineDict)
+				if (AppDomain.CurrentDomain.GetData("TOS_RTD_ENGINE_DICT") is Dictionary<string, object> sharedEngineDict
+					&& IsSharedEngineCompatible(sharedEngineDict))
 				{
-					_sharedValues = (ConcurrentDictionary<string, double>)sharedEngineDict["Values"];
-					_topicRefCounts = (Dictionary<string, int>)sharedEngineDict["RefCounts"];
-					_sharedSubscriptionLock = sharedEngineDict["LockObj"];
-					_sharedSubscribeAction = (Action<string, string>)sharedEngineDict["Subscribe"];
-					_sharedUnsubscribeAction = (Action<string>)sharedEngineDict["UnsubscribeKey"];
-					_sharedIsConnectedFunc = (Func<bool>)sharedEngineDict["IsConnected"];
-					_sharedStatusFunc = (Func<string>)sharedEngineDict["Status"];
-					_sharedLastErrorFunc = (Func<string>)sharedEngineDict["LastError"];
-					_sharedLoopCountFunc = (Func<int>)sharedEngineDict["LoopCount"];
-					_sharedSubscribeLogFunc = (Func<string>)sharedEngineDict["SubscribeLog"];
-					_isRunning = true;
-					_isEngineOwner = false;
-					_statusMessage = "Connected to Shared AppDomain Engine";
-					return;
+					Thread engineThread = sharedEngineDict.TryGetValue("ComThread", out var ct) ? ct as Thread : null;
+					if (engineThread != null && !engineThread.IsAlive)
+					{
+						AppDomain.CurrentDomain.SetData("TOS_RTD_ENGINE_DICT", null);
+					}
+					else
+					{
+						_sharedValues = (ConcurrentDictionary<string, double>)sharedEngineDict["Values"];
+						_topicRefCounts = (Dictionary<string, int>)sharedEngineDict["RefCounts"];
+						_crossAppLock = sharedEngineDict["LockObj"];
+						_sharedSubscribeAction = (Action<string, string>)sharedEngineDict["Subscribe"];
+						_sharedUnsubscribeAction = (Action<string>)sharedEngineDict["UnsubscribeKey"];
+						_sharedIsConnectedFunc = (Func<bool>)sharedEngineDict["IsConnected"];
+						_sharedStatusFunc = (Func<string>)sharedEngineDict["Status"];
+						_sharedLastErrorFunc = (Func<string>)sharedEngineDict["LastError"];
+						_sharedLoopCountFunc = (Func<int>)sharedEngineDict["LoopCount"];
+						_sharedSubscribeLogFunc = (Func<string>)sharedEngineDict["SubscribeLog"];
+						if (sharedEngineDict.ContainsKey("GetLastDataUtc"))
+						{
+							_getLastDataUtc = (Func<DateTime>)sharedEngineDict["GetLastDataUtc"];
+						}
+						if (sharedEngineDict.ContainsKey("GetTopicCount"))
+						{
+							_getTopicCount = (Func<int>)sharedEngineDict["GetTopicCount"];
+						}
+						else
+						{
+							_getTopicCount = () =>
+							{
+								if (_topicRefCounts != null)
+								{
+									lock (_crossAppLock)
+									{
+										int active = 0;
+										foreach (var kvp in _topicRefCounts)
+										{
+											if (kvp.Value > 0)
+											{
+												active++;
+											}
+										}
+										if (active > 0)
+										{
+											return active;
+										}
+									}
+								}
+								return _sharedValues?.Count ?? 0;
+							};
+							try
+							{
+								sharedEngineDict["GetTopicCount"] = _getTopicCount;
+							}
+							catch
+							{
+							}
+						}
+						_isRunning = true;
+						_isCrossAppDomainEngine = false;
+						_statusMessage = "Connected to Shared AppDomain Engine";
+						return;
+					}
 				}
+
 				_sharedValues = new ConcurrentDictionary<string, double>(StringComparer.OrdinalIgnoreCase);
 				_topicRefCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-				_sharedSubscriptionLock = new object();
-				_isEngineOwner = true;
-				_sharedSubscribeAction = (string quoteType, string symbol) =>
+				_crossAppLock = new object();
+				_isCrossAppDomainEngine = true;
+
+				_sharedSubscribeAction = delegate (string quoteType, string symbol)
 				{
-					lock (_sharedSubscriptionLock)
+					lock (_crossAppLock)
 					{
-						_subscribeQueue.Enqueue((symbol, quoteType));
+						string key = symbol + ":" + quoteType;
+						bool needsSub;
+						lock (_globalLock)
+						{
+							needsSub = !_topicsByKey.ContainsKey(key);
+						}
+						if (needsSub)
+						{
+							_subscribeQueue.Enqueue((symbol, quoteType));
+						}
 					}
 				};
-				_sharedUnsubscribeAction = (string topicKey) =>
+
+				_sharedUnsubscribeAction = delegate (string key)
 				{
-					lock (_sharedSubscriptionLock)
+					lock (_crossAppLock)
 					{
-						_unsubscribeQueue.Enqueue(topicKey);
+						_unsubscribeQueue.Enqueue(key);
 					}
 				};
+
 				_sharedIsConnectedFunc = () => _isConnected;
 				_sharedStatusFunc = () => _statusMessage;
 				_sharedLastErrorFunc = () => _lastErrorMessage;
 				_sharedLoopCountFunc = () => _loopCount;
 				_sharedSubscribeLogFunc = () => _subscribeLog;
-				Dictionary<string, object> engineData = new Dictionary<string, object>
+				_getLastDataUtc = () => _lastDataReceivedUtc;
+				_getTopicCount = () =>
 				{
-					{ "Values", _sharedValues },
-					{ "RefCounts", _topicRefCounts },
-					{ "LockObj", _sharedSubscriptionLock },
-					{ "Subscribe", _sharedSubscribeAction },
-					{ "UnsubscribeKey", _sharedUnsubscribeAction },
-					{ "IsConnected", _sharedIsConnectedFunc },
-					{ "Status", _sharedStatusFunc },
-					{ "LastError", _sharedLastErrorFunc },
-					{ "LoopCount", _sharedLoopCountFunc },
-					{ "SubscribeLog", _sharedSubscribeLogFunc }
+					lock (_globalLock)
+					{
+						if (_topicsById.Count > 0)
+						{
+							return _topicsById.Count;
+						}
+					}
+					if (_topicRefCounts != null)
+					{
+						lock (_crossAppLock)
+						{
+							int active = 0;
+							foreach (var kvp in _topicRefCounts)
+							{
+								if (kvp.Value > 0)
+								{
+									active++;
+								}
+							}
+							return active;
+						}
+					}
+					return 0;
 				};
-				AppDomain.CurrentDomain.SetData("TOS_RTD_ENGINE_DICT", engineData);
-				_isRunning = true;
-				_statusMessage = "Initializing COM...";
+
 				_comThread = new Thread(ComThreadLoop)
 				{
 					Name = "TOS_RTD_SHARED_COM",
 					IsBackground = true
 				};
 				_comThread.SetApartmentState(ApartmentState.STA);
+
+				Dictionary<string, object> sharedEngineData = new Dictionary<string, object>
+				{
+					{ "Values", _sharedValues },
+					{ "RefCounts", _topicRefCounts },
+					{ "LockObj", _crossAppLock },
+					{ "Subscribe", _sharedSubscribeAction },
+					{ "UnsubscribeKey", _sharedUnsubscribeAction },
+					{ "IsConnected", _sharedIsConnectedFunc },
+					{ "Status", _sharedStatusFunc },
+					{ "LastError", _sharedLastErrorFunc },
+					{ "LoopCount", _sharedLoopCountFunc },
+					{ "SubscribeLog", _sharedSubscribeLogFunc },
+					{ "GetLastDataUtc", _getLastDataUtc },
+					{ "GetTopicCount", _getTopicCount },
+					{ "ComThread", _comThread }
+				};
+				AppDomain.CurrentDomain.SetData("TOS_RTD_ENGINE_DICT", sharedEngineData);
+				_isRunning = true;
+				_statusMessage = "Initializing COM...";
 				_comThread.Start();
 			}
 		}
@@ -202,25 +386,85 @@ namespace VelocityHub
 				return;
 			}
 			string topicKey = symbol + ":" + quoteType;
-			lock (_sharedSubscriptionLock)
+			lock (_crossAppLock)
 			{
 				if (!_clientSubscribedKeys.Add(topicKey))
 				{
 					return;
 				}
-				if (_topicRefCounts.TryGetValue(topicKey, out var refCount))
+				if (_topicRefCounts.TryGetValue(topicKey, out var currentRefCount))
 				{
-					_topicRefCounts[topicKey] = refCount + 1;
-					return;
+					_topicRefCounts[topicKey] = Math.Max(1, currentRefCount + 1);
 				}
-				_topicRefCounts[topicKey] = 1;
-				if (_isEngineOwner)
+				else
 				{
-					_subscribeQueue.Enqueue((symbol, quoteType));
+					_topicRefCounts[topicKey] = 1;
+				}
+
+				if (_isCrossAppDomainEngine)
+				{
+					bool needsSub;
+					lock (_globalLock)
+					{
+						needsSub = !_topicsByKey.ContainsKey(topicKey);
+					}
+					if (needsSub)
+					{
+						_subscribeQueue.Enqueue((symbol, quoteType));
+					}
 				}
 				else
 				{
 					_sharedSubscribeAction?.Invoke(quoteType, symbol);
+				}
+			}
+		}
+
+		public void Unsubscribe(string quoteType, string symbol)
+		{
+			if (string.IsNullOrEmpty(symbol) || string.IsNullOrEmpty(quoteType))
+			{
+				return;
+			}
+			string topicKey = symbol + ":" + quoteType;
+			lock (_crossAppLock)
+			{
+				if (!_clientSubscribedKeys.Remove(topicKey))
+				{
+					return;
+				}
+				if (!_topicRefCounts.TryGetValue(topicKey, out var currentRefCount))
+				{
+					return;
+				}
+				if (currentRefCount <= 1)
+				{
+					_topicRefCounts[topicKey] = 0;
+					string closureKey = topicKey;
+					Task.Run(async delegate
+					{
+						await Task.Delay(5000);
+						lock (_crossAppLock)
+						{
+							if (_topicRefCounts.TryGetValue(closureKey, out int activeRefs) && activeRefs > 0)
+							{
+								return;
+							}
+							_topicRefCounts.Remove(closureKey);
+							if (_isCrossAppDomainEngine)
+							{
+								_unsubscribeQueue.Enqueue(closureKey);
+							}
+							else
+							{
+								_sharedUnsubscribeAction?.Invoke(closureKey);
+							}
+						}
+					});
+				}
+				else
+				{
+					_topicRefCounts[topicKey] = currentRefCount - 1;
 				}
 			}
 		}
@@ -232,37 +476,50 @@ namespace VelocityHub
 				return;
 			}
 			List<string> keysToRemove = new List<string>();
-			lock (_sharedSubscriptionLock)
+			lock (_crossAppLock)
 			{
-				foreach (string subscribedKey in _clientSubscribedKeys)
+				foreach (string mySubscription in _clientSubscribedKeys)
 				{
-					if (subscribedKey.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+					if (mySubscription.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
 					{
-						keysToRemove.Add(subscribedKey);
+						keysToRemove.Add(mySubscription);
 					}
 				}
 				foreach (string topicKey in keysToRemove)
 				{
 					_clientSubscribedKeys.Remove(topicKey);
-					if (!_topicRefCounts.TryGetValue(topicKey, out var refCount))
+					if (!_topicRefCounts.TryGetValue(topicKey, out var currentRefCount))
 					{
 						continue;
 					}
-					if (refCount <= 1)
+					if (currentRefCount <= 1)
 					{
-						_topicRefCounts.Remove(topicKey);
-						if (_isEngineOwner)
+						_topicRefCounts[topicKey] = 0;
+						string closureKey = topicKey;
+						Task.Run(async delegate
 						{
-							_unsubscribeQueue.Enqueue(topicKey);
-						}
-						else
-						{
-							_sharedUnsubscribeAction?.Invoke(topicKey);
-						}
+							await Task.Delay(5000);
+							lock (_crossAppLock)
+							{
+								if (_topicRefCounts.TryGetValue(closureKey, out int activeRefs) && activeRefs > 0)
+								{
+									return;
+								}
+								_topicRefCounts.Remove(closureKey);
+								if (_isCrossAppDomainEngine)
+								{
+									_unsubscribeQueue.Enqueue(closureKey);
+								}
+								else
+								{
+									_sharedUnsubscribeAction?.Invoke(closureKey);
+								}
+							}
+						});
 					}
 					else
 					{
-						_topicRefCounts[topicKey] = refCount - 1;
+						_topicRefCounts[topicKey] = currentRefCount - 1;
 					}
 				}
 			}
@@ -271,31 +528,44 @@ namespace VelocityHub
 		public void ClearAll()
 		{
 			List<string> keysToRemove = new List<string>();
-			lock (_sharedSubscriptionLock)
+			lock (_crossAppLock)
 			{
 				keysToRemove.AddRange(_clientSubscribedKeys);
 				foreach (string topicKey in keysToRemove)
 				{
 					_clientSubscribedKeys.Remove(topicKey);
-					if (!_topicRefCounts.TryGetValue(topicKey, out var refCount))
+					if (!_topicRefCounts.TryGetValue(topicKey, out var currentRefCount))
 					{
 						continue;
 					}
-					if (refCount <= 1)
+					if (currentRefCount <= 1)
 					{
-						_topicRefCounts.Remove(topicKey);
-						if (_isEngineOwner)
+						_topicRefCounts[topicKey] = 0;
+						string closureKey = topicKey;
+						Task.Run(async delegate
 						{
-							_unsubscribeQueue.Enqueue(topicKey);
-						}
-						else
-						{
-							_sharedUnsubscribeAction?.Invoke(topicKey);
-						}
+							await Task.Delay(5000);
+							lock (_crossAppLock)
+							{
+								if (_topicRefCounts.TryGetValue(closureKey, out int activeRefs) && activeRefs > 0)
+								{
+									return;
+								}
+								_topicRefCounts.Remove(closureKey);
+								if (_isCrossAppDomainEngine)
+								{
+									_unsubscribeQueue.Enqueue(closureKey);
+								}
+								else
+								{
+									_sharedUnsubscribeAction?.Invoke(closureKey);
+								}
+							}
+						});
 					}
 					else
 					{
-						_topicRefCounts[topicKey] = refCount - 1;
+						_topicRefCounts[topicKey] = currentRefCount - 1;
 					}
 				}
 			}
@@ -303,105 +573,271 @@ namespace VelocityHub
 
 		private static void ComThreadLoop()
 		{
+			DateTime lastHeartbeatUtc = DateTime.UtcNow;
+
+			while (_isRunning)
+			{
+				if (_reconnectRequested)
+				{
+					_reconnectRequested = false;
+					HandleDisconnect("TOS notified Disconnect");
+				}
+				if (!_isConnected || _rtdServer == null)
+				{
+					if (!TryConnectServer())
+					{
+						Thread.Sleep(2000);
+						continue;
+					}
+				}
+
+				_loopCount++;
+				try
+				{
+					Application.DoEvents();
+					for (int i = 0; i < 100; i++)
+					{
+						if (!_unsubscribeQueue.TryDequeue(out var unsubKey))
+						{
+							break;
+						}
+						UnsubscribeTopicInternal(unsubKey);
+					}
+					for (int j = 0; j < 100; j++)
+					{
+						if (!_subscribeQueue.TryDequeue(out (string symbol, string quoteType) subRequest))
+						{
+							break;
+						}
+						SubscribeTopicInternal(subRequest.quoteType, subRequest.symbol);
+					}
+					_updateSink.HasUpdate = false;
+					RefreshRtdTopics();
+
+					if (_isConnected && _rtdServer != null && (DateTime.UtcNow - lastHeartbeatUtc).TotalSeconds >= 3.0)
+					{
+						lastHeartbeatUtc = DateTime.UtcNow;
+						CheckHeartbeat();
+
+						// Watchdog de reconexión tras fallo de internet:
+						// Si hay tópicos suscritos pero no se reciben datos desde hace más de 30s,
+						// forzar ciclo de reconexión COM para reactivar el streaming interno de ThinkOrSwim.
+						if (_topicsById.Count > 0 && _lastDataReceivedUtc != DateTime.MinValue && (DateTime.UtcNow - _lastDataReceivedUtc).TotalSeconds > 30.0)
+						{
+							HandleDisconnect("Data stalled for > 30s (Internet reconnect recovery)");
+						}
+					}
+				}
+				catch (Exception ex)
+				{
+					_lastErrorMessage = "Loop error: " + ex.Message;
+				}
+				Thread.Sleep(100);
+			}
+
+			DoCleanup();
+		}
+
+		private static bool TryConnectServer()
+		{
 			try
 			{
-				_statusMessage = "Initializing COM...";
+				_statusMessage = "Connecting to TOS RTD...";
 				Type typeFromProgID = Type.GetTypeFromProgID("Tos.RTD");
 				if (typeFromProgID == null)
 				{
 					_statusMessage = "ERROR: Tos.RTD not registered";
 					_lastErrorMessage = "Tos.RTD COM class not found. Is ThinkOrSwim running?";
-					return;
+					return false;
 				}
-				_statusMessage = "Creating RTD server...";
+
 				_rtdServer = Activator.CreateInstance(typeFromProgID);
 				if (_rtdServer == null)
 				{
 					_statusMessage = "ERROR: Could not create Tos.RTD";
 					_lastErrorMessage = "Activator.CreateInstance returned null";
-					return;
+					return false;
 				}
+
 				_updateSink = new RtdUpdateSink();
-				_statusMessage = "Calling ServerStart...";
-				int startResult = 0;
+				_updateSink.OnDisconnectAction = OnSinkDisconnected;
+
+				int serverStartResult = 0;
 				try
 				{
 					dynamic rawStartResult = _rtdServer.ServerStart(_updateSink);
 					try
 					{
-						startResult = Convert.ToInt32(rawStartResult);
+						serverStartResult = Convert.ToInt32(rawStartResult);
 					}
 					catch
 					{
-						startResult = (((rawStartResult != null) ? true : false) ? 1 : 0);
+						serverStartResult = ((rawStartResult != null) ? 1 : 0);
 					}
 				}
 				catch (Exception ex)
 				{
 					_statusMessage = "ERROR: ServerStart failed";
 					_lastErrorMessage = "ServerStart exception: " + ex.Message;
-					return;
+					CleanUpServerObject();
+					return false;
 				}
-				if (startResult < 0)
+
+				if (serverStartResult < 0)
 				{
-					_statusMessage = $"ERROR: ServerStart={startResult}";
-					_lastErrorMessage = $"ServerStart returned {startResult}";
-					return;
+					_statusMessage = $"ERROR: ServerStart={serverStartResult}";
+					_lastErrorMessage = $"ServerStart returned {serverStartResult}";
+					CleanUpServerObject();
+					return false;
 				}
+
 				_isConnected = true;
+				_consecutiveErrors = 0;
+				_lastDataReceivedUtc = DateTime.UtcNow;
 				_statusMessage = "Connected to TOS RTD ✓";
 				_lastErrorMessage = "";
-				while (_isRunning)
+
+				RequeueAllActiveSubscriptions();
+				return true;
+			}
+			catch (Exception ex)
+			{
+				_statusMessage = "Connect failed: " + ex.Message;
+				_lastErrorMessage = ex.Message;
+				CleanUpServerObject();
+				return false;
+			}
+		}
+
+		private static void RequeueAllActiveSubscriptions()
+		{
+			lock (_globalLock)
+			{
+				_topicsById.Clear();
+				_topicsByKey.Clear();
+			}
+			lock (_crossAppLock)
+			{
+				if (_topicRefCounts != null)
 				{
-					_loopCount++;
-					try
+					foreach (var kvp in _topicRefCounts)
 					{
-						Application.DoEvents();
-						for (int i = 0; i < 100; i++)
+						if (kvp.Value > 0)
 						{
-							if (!_unsubscribeQueue.TryDequeue(out string topicKeyToUnsub))
+							string key = kvp.Key;
+							int idx = key.IndexOf(':');
+							if (idx > 0)
 							{
-								break;
+								string sym = key.Substring(0, idx);
+								string quote = key.Substring(idx + 1);
+								_subscribeQueue.Enqueue((sym, quote));
 							}
-							UnsubscribeTopicInternal(topicKeyToUnsub);
 						}
-						for (int j = 0; j < 100; j++)
-						{
-							if (!_subscribeQueue.TryDequeue(out (string symbol, string quoteType) subRequest))
-							{
-								break;
-							}
-							SubscribeTopicInternal(subRequest.quoteType, subRequest.symbol);
-						}
-						_updateSink.HasUpdate = false;
-						RefreshRtdTopics();
 					}
-					catch (Exception ex2)
-					{
-						_lastErrorMessage = "Loop error: " + ex2.Message;
-					}
-					Thread.Sleep(100);
 				}
 			}
-			catch (Exception ex3)
+		}
+
+		private static void OnSinkDisconnected()
+		{
+			// SPEC-013: NO limpiar aquí. Este callback puede dispararse de forma síncrona
+			// dentro de ServerTerminate(); solo se solicita la reconexión al hilo COM.
+			_reconnectRequested = true;
+		}
+
+		private static void HandleDisconnect(string reason)
+		{
+			if (!_isConnected && _rtdServer == null)
 			{
-				_statusMessage = "FATAL: " + ex3.Message;
-				_lastErrorMessage = ex3.ToString();
+				return;
+			}
+			_isConnected = false;
+			_statusMessage = "Disconnected: " + reason;
+			_lastErrorMessage = reason;
+			CleanUpServerObject();
+		}
+
+		private static void CleanUpServerObject()
+		{
+			// SPEC-013: guarda de reentrada atómica contra recursión Disconnect -> ServerTerminate.
+			if (Interlocked.CompareExchange(ref _disconnecting, 1, 0) != 0)
+			{
+				return;
+			}
+			try
+			{
+				dynamic server = _rtdServer;
+				RtdUpdateSink sink = _updateSink;
+				_rtdServer = null;
+				_isConnected = false;
+				if (sink != null)
+				{
+					sink.OnDisconnectAction = null;
+				}
+				if (server != null)
+				{
+					try
+					{
+						server.ServerTerminate();
+					}
+					catch
+					{
+					}
+					try
+					{
+						Marshal.ReleaseComObject(server);
+					}
+					catch
+					{
+					}
+				}
+			}
+			catch
+			{
 			}
 			finally
 			{
-				TerminateComServer();
+				Interlocked.Exchange(ref _disconnecting, 0);
+			}
+		}
+
+		private static void CheckHeartbeat()
+		{
+			if (_rtdServer == null || !_isConnected)
+			{
+				return;
+			}
+			try
+			{
+				int hb = _rtdServer.Heartbeat();
+				if (hb <= 0)
+				{
+					HandleDisconnect("Heartbeat returned inactive");
+				}
+			}
+			catch (COMException comEx)
+			{
+				HandleDisconnect("TOS RPC Heartbeat failed: " + comEx.Message);
+			}
+			catch (Exception ex)
+			{
+				string msg = ex.Message ?? "";
+				if (msg.IndexOf("RPC", StringComparison.OrdinalIgnoreCase) >= 0 ||
+					msg.IndexOf("disconnected", StringComparison.OrdinalIgnoreCase) >= 0)
+				{
+					HandleDisconnect("TOS RPC Heartbeat failed: " + msg);
+				}
 			}
 		}
 
 		private static void SubscribeTopicInternal(string quoteType, string symbol)
 		{
-			if (_rtdServer == null)
+			if (_rtdServer == null || !_isConnected)
 			{
 				return;
 			}
 			string topicKey = symbol + ":" + quoteType;
-			lock (_engineStateLock)
+			lock (_globalLock)
 			{
 				if (_topicsByKey.ContainsKey(topicKey))
 				{
@@ -409,7 +845,7 @@ namespace VelocityHub
 				}
 			}
 			int topicId = -1;
-			lock (_engineStateLock)
+			lock (_globalLock)
 			{
 				int candidateId;
 				do
@@ -424,32 +860,32 @@ namespace VelocityHub
 				while (_topicsById.ContainsKey(candidateId));
 				topicId = candidateId;
 			}
-			dynamic initialValue = null;
+			dynamic initialRawValue = null;
 			string connectError = null;
 			try
 			{
-				object[] topicArgs = new object[2] { quoteType, symbol };
-				bool newValues = true;
-				initialValue = _rtdServer.ConnectData(topicId, ref topicArgs, ref newValues);
+				object[] connectArgs = new object[2] { quoteType, symbol };
+				bool getNewValues = true;
+				initialRawValue = _rtdServer.ConnectData(topicId, ref connectArgs, ref getNewValues);
 			}
-			catch (Exception ex)
+			catch (Exception ex1)
 			{
-				connectError = "A1:" + ex.Message;
+				connectError = "A1:" + ex1.Message;
 				try
 				{
-					object[] topicArgsByVal = new object[2] { quoteType, symbol };
-					bool newValuesByVal = true;
-					initialValue = _rtdServer.ConnectData(topicId, topicArgsByVal, newValuesByVal);
+					object[] connectArgsByVal = new object[2] { quoteType, symbol };
+					bool getNewValuesByVal = true;
+					initialRawValue = _rtdServer.ConnectData(topicId, connectArgsByVal, getNewValuesByVal);
 					connectError = null;
 				}
 				catch (Exception ex2)
 				{
-					connectError = "A1:" + ex.Message + " | A2:" + ex2.Message;
+					connectError = "A1:" + ex1.Message + " | A2:" + ex2.Message;
 					try
 					{
-						Array topicStringArray = new string[2] { quoteType, symbol };
-						bool newValuesArr = true;
-						initialValue = _rtdServer.ConnectData(topicId, ref topicStringArray, ref newValuesArr);
+						Array connectArgsArray = new string[2] { quoteType, symbol };
+						bool getNewValuesArray = true;
+						initialRawValue = _rtdServer.ConnectData(topicId, ref connectArgsArray, ref getNewValuesArray);
 						connectError = null;
 					}
 					catch (Exception ex3)
@@ -461,6 +897,12 @@ namespace VelocityHub
 			if (connectError != null)
 			{
 				_lastErrorMessage = "Sub " + topicKey + ": " + connectError;
+				if (connectError.IndexOf("0x800706BA", StringComparison.OrdinalIgnoreCase) >= 0 ||
+					connectError.IndexOf("0x80010108", StringComparison.OrdinalIgnoreCase) >= 0 ||
+					connectError.IndexOf("RPC server is unavailable", StringComparison.OrdinalIgnoreCase) >= 0)
+				{
+					HandleDisconnect("ConnectData RPC failure: " + connectError);
+				}
 				return;
 			}
 			TopicInfo topicInfo = new TopicInfo
@@ -471,18 +913,18 @@ namespace VelocityHub
 				Value = 0.0,
 				LastUpdate = DateTime.UtcNow
 			};
-			if (initialValue != null)
+			if (initialRawValue != null)
 			{
 				try
 				{
-					topicInfo.Value = Convert.ToDouble(initialValue);
+					topicInfo.Value = Convert.ToDouble(initialRawValue);
 				}
 				catch
 				{
 				}
 				_sharedValues[topicKey] = topicInfo.Value;
 			}
-			lock (_engineStateLock)
+			lock (_globalLock)
 			{
 				_topicsById[topicId] = topicInfo;
 				_topicsByKey[topicKey] = topicInfo;
@@ -491,16 +933,20 @@ namespace VelocityHub
 			_subscribeLog = _subscribeLog + "OK:" + topicKey + " ";
 		}
 
-		private static void UnsubscribeTopicInternal(string topicKey)
+		private static void UnsubscribeTopicInternal(string key)
 		{
-			if (_rtdServer == null)
+			if (_rtdServer == null || !_isConnected)
 			{
 				return;
 			}
 			int topicId = -1;
-			lock (_engineStateLock)
+			lock (_globalLock)
 			{
-				if (_topicsByKey.TryGetValue(topicKey, out TopicInfo topicInfo))
+				if (_topicRefCounts.ContainsKey(key))
+				{
+					return;
+				}
+				if (_topicsByKey.TryGetValue(key, out var topicInfo))
 				{
 					topicId = topicInfo.TopicId;
 				}
@@ -514,14 +960,14 @@ namespace VelocityHub
 				catch
 				{
 				}
-				lock (_engineStateLock)
+				lock (_globalLock)
 				{
-					_topicsByKey.Remove(topicKey);
+					_topicsByKey.Remove(key);
 					_topicsById.Remove(topicId);
-					_sharedValues.TryRemove(topicKey, out var _);
+					_sharedValues.TryRemove(key, out var _);
 				}
 			}
-			lock (_engineStateLock)
+			lock (_globalLock)
 			{
 				_statusMessage = ((_topicsById.Count > 0) ? $"Connected — {_topicsById.Count} topics" : "Connected ✓");
 			}
@@ -529,7 +975,7 @@ namespace VelocityHub
 
 		private static void RefreshRtdTopics()
 		{
-			if (_rtdServer == null)
+			if (_rtdServer == null || !_isConnected)
 			{
 				return;
 			}
@@ -537,26 +983,29 @@ namespace VelocityHub
 			{
 				int topicCount = 0;
 				dynamic rawData = _rtdServer.RefreshData(ref topicCount);
-				bool isNullData = rawData == null;
-				if (isNullData || topicCount == 0)
+				_consecutiveErrors = 0;
+				if (rawData == null || topicCount == 0)
 				{
 					return;
 				}
+
+				_lastDataReceivedUtc = DateTime.UtcNow;
+
 				if (!(rawData is object[,] dataMatrix))
 				{
 					try
 					{
-						Array genericArray = (Array)rawData;
-						if (genericArray.Rank == 2)
+						Array genericMatrix = (Array)rawData;
+						if (genericMatrix.Rank == 2)
 						{
-							int cols = genericArray.GetLength(1);
-							for (int i = 0; i < cols; i++)
+							int columnCount = genericMatrix.GetLength(1);
+							for (int i = 0; i < columnCount; i++)
 							{
 								try
 								{
-									int topicId = Convert.ToInt32(genericArray.GetValue(0, i));
-									object rawVal = genericArray.GetValue(1, i);
-									UpdateTopicValue(topicId, rawVal);
+									int topicId = Convert.ToInt32(genericMatrix.GetValue(0, i));
+									object rawVal = genericMatrix.GetValue(1, i);
+									UpdateTopic(topicId, rawVal);
 								}
 								catch
 								{
@@ -576,7 +1025,7 @@ namespace VelocityHub
 					{
 						int topicId = Convert.ToInt32(dataMatrix[0, j]);
 						object rawVal = dataMatrix[1, j];
-						UpdateTopicValue(topicId, rawVal);
+						UpdateTopic(topicId, rawVal);
 					}
 					catch
 					{
@@ -585,72 +1034,61 @@ namespace VelocityHub
 			}
 			catch (Exception ex)
 			{
-				if (!ex.Message.Contains("RPC"))
+				_consecutiveErrors++;
+				string msg = ex.Message ?? "";
+				bool isRpcOrCom = ex is COMException ||
+								 msg.IndexOf("RPC", StringComparison.OrdinalIgnoreCase) >= 0 ||
+								 msg.IndexOf("disconnected", StringComparison.OrdinalIgnoreCase) >= 0 ||
+								 msg.IndexOf("0x800706BA", StringComparison.OrdinalIgnoreCase) >= 0 ||
+								 msg.IndexOf("0x80010108", StringComparison.OrdinalIgnoreCase) >= 0;
+
+				if (isRpcOrCom || _consecutiveErrors >= 3)
 				{
-					_lastErrorMessage = "Refresh: " + ex.Message;
+					HandleDisconnect($"TOS connection lost ({ex.GetType().Name}): {msg}");
+				}
+				else
+				{
+					_lastErrorMessage = "Refresh: " + msg;
 				}
 			}
 		}
 
-		private static void UpdateTopicValue(int topicId, object rawValue)
+		private static void UpdateTopic(int topicId, object rawVal)
 		{
-			lock (_engineStateLock)
+			lock (_globalLock)
 			{
-				if (!_topicsById.TryGetValue(topicId, out TopicInfo topicInfo))
+				if (!_topicsById.TryGetValue(topicId, out var topicInfo))
 				{
 					return;
 				}
-				double numericValue = 0.0;
-				if (rawValue != null)
+				double parsedValue = 0.0;
+				if (rawVal != null)
 				{
 					try
 					{
-						numericValue = Convert.ToDouble(rawValue);
+						parsedValue = Convert.ToDouble(rawVal);
 					}
 					catch
 					{
 					}
 				}
-				topicInfo.Value = numericValue;
+				topicInfo.Value = parsedValue;
 				topicInfo.LastUpdate = DateTime.UtcNow;
-				string topicKey = topicInfo.Symbol + ":" + topicInfo.QuoteType;
-				_sharedValues[topicKey] = numericValue;
+				string key = topicInfo.Symbol + ":" + topicInfo.QuoteType;
+				_sharedValues[key] = parsedValue;
 			}
 		}
 
-		private static void TerminateComServer()
+		private static void DoCleanup()
 		{
 			_isConnected = false;
-			try
-			{
-				if (_rtdServer != null)
-				{
-					try
-					{
-						_rtdServer.ServerTerminate();
-					}
-					catch
-					{
-					}
-					try
-					{
-						Marshal.ReleaseComObject(_rtdServer);
-					}
-					catch
-					{
-					}
-					_rtdServer = null;
-				}
-			}
-			catch
-			{
-			}
+			CleanUpServerObject();
 			_statusMessage = "Disconnected";
 		}
 
 		private static void OnIdleGraceTimerElapsed(object state)
 		{
-			lock (_engineStateLock)
+			lock (_globalLock)
 			{
 				if (_idleGraceTimer != null)
 				{
@@ -669,7 +1107,7 @@ namespace VelocityHub
 			}
 			_isDisposed = true;
 			ClearAll();
-			lock (_engineStateLock)
+			lock (_globalLock)
 			{
 				_activeClientInstances--;
 				if (_activeClientInstances <= 0)

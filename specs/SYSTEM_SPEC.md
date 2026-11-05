@@ -105,7 +105,7 @@ Definido en [`InstrumentPreset.cs`](../InstrumentPreset.cs) con 19 configuracion
 - [`OptionContract.cs`](../OptionContract.cs): `Symbol` (`string`), `Strike` (`double`), `Type` (`OptionType`), `IsITM` (`bool`), `IsATM` (`bool`).
 - [`OptionType.cs`](../OptionType.cs): `enum OptionType { Call, Put }`.
 - [`TopicInfo.cs`](../TopicInfo.cs): `TopicId` (`int`), `Symbol` (`string`), `QuoteType` (`string`), `Value` (`double`), `LastUpdate` (`DateTime`).
-- [`IRTDUpdateEvent.cs`](../IRTDUpdateEvent.cs) y [`RtdUpdateSink.cs`](../RtdUpdateSink.cs): Interfaz COM `IDispatch` (`Guid("A43788C1-D91B-11D3-8F39-00C04F3651B8")`) con `UpdateNotify()` (`DispId 10`), `HeartbeatInterval` (`DispId 11`, respaldado por `_heartbeatInterval = 200`) y `Disconnect()` (`DispId 12`).
+- [`IRTDUpdateEvent.cs`](../IRTDUpdateEvent.cs) y [`RtdUpdateSink.cs`](../RtdUpdateSink.cs): Interfaz COM `IDispatch` (`Guid("A43788C1-D91B-11D3-8F39-00C04F3651B8")`) con `UpdateNotify()` (`DispId 10`), `HeartbeatInterval` (`DispId 11`, respaldado por `_heartbeatInterval = 200`) y `Disconnect()` (`DispId 12`, que despacha `OnDisconnectAction` hacia `HandleDisconnect` para reconexión automática resiliente).
 - [`OptionSymbolBuilder.cs`](../OptionSymbolBuilder.cs): Motor estático de expiraciones y símbolos con tabla `MonthCodes` (`1=F .. 12=Z`), detector de fin de mes hábil `IsLastBusinessDayOfMonth(DateTime date)`, detectores de vencimiento mensual `IsMonthly` / `IsVixMonthly` y constructores de prefijos CME (`ComputeEsPrefix`, `ComputeNqPrefix`, `ComputeYmPrefix`).
 
 ---
@@ -151,10 +151,12 @@ Para cada par `(callSym, putSym)` en `_subscribedStrikePairs`, sean $B, A, V, \G
    $$\text{DEX} \mathrel{+}= V \cdot |\Delta| \cdot S \cdot 0.01 \cdot M_{\text{mult}}$$
 5. **VANNA (`VannaCall` / `VannaPut`)**:
    $$\text{VANNA} \mathrel{+}= (V \cdot |\Delta| \cdot 0.01) \cdot S \cdot 0.01 \cdot M_{\text{mult}}$$
-6. **Suavizado Exponencial (EMA `0.1` / `0.9`)**:
+6. **Suavizado Exponencial de Flujo de Ventana (EMA `0.1` / `0.9` — SPEC-010)**:
+   - Para mantener la misma escala temporal con el flujo de la ventana mostrado en el HUD (`totalFlow`), la entrada de la EMA es el diferencial incremental en la ventana deslizante:
+     $$\text{TotalFlow}_k = \max(0, (\text{Call}_t + \text{Put}_t) - (S_{\text{ref}}.\text{Call} + S_{\text{ref}}.\text{Put}))$$
    - Si existe muestra previa $t-1$ en `_optionsSnapshotsQueue`:
-     $$\text{EMA}_t = 0.1 \cdot (\text{Call}_t + \text{Put}_t) + 0.9 \cdot \text{EMA}_{t-1}$$
-   - Si es la primera muestra: $\text{EMA}_0 = \text{Call}_0 + \text{Put}_0$.
+     $$\text{EMA}_t = 0.1 \cdot \text{TotalFlow}_k + 0.9 \cdot \text{EMA}_{t-1}$$
+   - Si es la primera muestra válida tras conectar RTD: $\text{EMA}_0 = \text{TotalFlow}_k = 0$. Muestras con volumen nulo durante el warm-up inicial de RTD no se encolan, evitando deltas espurios de arranque.
 
 ### 3.4 Diferencial en Ventana Deslizante y Clasificación Visual (`RenderHud` y `FormatOptionMetricCell`)
 En cada ciclo de pintado (`RenderHud`):
@@ -174,15 +176,21 @@ En cada ciclo de pintado (`RenderHud`):
        - Si `callRatio >= 0.5f`: `isSpike ? Color.FromArgb(255, 0, 220, 100) : AskColor`.
        - Si `callRatio < 0.5f`: `isSpike ? Color.FromArgb(255, 255, 80, 80) : BidColor`.
 
-### 3.5 Lógica de Alertas Sonoras y Confluencia (`RenderHud` y `PlayAlertSoundAsync`)
-Todas las alertas aplican un *cooldown* mínimo de `1.0` segundo (`(utcNow - lastAlert).TotalSeconds > 1.0`) y reproducen el archivo `.wav` de forma asíncrona en `ThreadPool.QueueUserWorkItem` mediante `System.Media.SoundPlayer.PlaySync()`:
-- **Alerta Velocidad V1**: `EnableHudVelocityAlert1 && vol1Sum >= HudVelocityAlertThreshold1`.
-- **Alerta Velocidad V2**: `EnableHudVelocityAlert2 && vol2Sum >= HudVelocityAlertThreshold2`.
-- **Estado y Alerta de Confluencia**:
-  - Sea $T = \text{ConfluenceThreshold} / 100.0$.
-  - **Confluencia Alcista (`isBullishOptionsConfluence`)**: Las 4 métricas (`KINETIC`, `GEX`, `DEX`, `VANNA`) tienen simultáneamente $\text{callRatio} \ge T$.
-  - **Confluencia Bajista (`isBearishOptionsConfluence`)**: Las 4 métricas tienen simultáneamente $\text{callRatio} \le 1 - T$.
+### 3.5 Lógica de Alertas Sonoras y Confluencia (`CheckAlerts`, `EvaluateAlertsFromTimer` y `PlayAlertSoundAsync`)
+El sistema de alertas opera de forma desacoplada y continua (evaluándose tanto en `OnOptionsPollTimerElapsed` cada `500ms` bajo `lock (_dataLock)` como en `RenderHud`), con soporte para reproducción asíncrona segura en `ThreadPool.QueueUserWorkItem`, detección de flanco (*edge-triggered* con rearme automático), enfriamiento configurable (`AlertCooldownSeconds`), sonido de contingencia (*fallback*) y destello visual en el HUD (`EnableHudAlertFlash`):
+- **Sonido de Contingencia (*Fallback*)**: Si no se selecciona un archivo `.wav` personalizado (`HudVelocityAlertCustomSound1/2` o `ConfluenceAlertCustomSound` vacíos o inexistentes), el sistema resuelve y reproduce el sonido nativo de Quantower (`Sounds\DefaultAlert.wav`) o `System.Media.SystemSounds.Asterisk` como fallback.
+- **Trazabilidad en Logs**: Cada alerta disparada escribe un mensaje informativo en el registro de Quantower (`Core.Instance.Loggers.Log`).
+- **Alerta Velocidad V1**: `EnableHudVelocityAlert1 && vol1Sum >= HudVelocityAlertThreshold1` (con rearme al caer el volumen bajo el 85% del umbral o expirar `AlertCooldownSeconds`).
+- **Alerta Velocidad V2**: `EnableHudVelocityAlert2 && vol2Sum >= HudVelocityAlertThreshold2` (con rearme al caer el volumen bajo el 85% del umbral o expirar `AlertCooldownSeconds`).
+- **Estado y Alerta de Confluencia con Histéresis**:
+  - Sea $T_{entry} = \text{ConfluenceThreshold} / 100.0$ (por defecto `0.80`).
+  - Sea $T_{exit} = \min(\text{ConfluenceRetentionThreshold}, \text{ConfluenceThreshold} - 5) / 100.0$ (por defecto `0.70`).
+  - Requiere datos reales de opciones (`hasOptionsData == true`).
+  - **Confluencia Alcista (`isBullishOptionsConfluence`)**: Se activa si las 4 métricas (`KINETIC`, `GEX`, `DEX`, `VANNA`) superan simultáneamente $\text{callRatio} \ge T_{entry}$, y se retiene activa mientras ninguna caiga por debajo de $T_{exit}$.
+  - **Confluencia Bajista (`isBearishOptionsConfluence`)**: Se activa si las 4 métricas caen simultáneamente a $\text{callRatio} \le 1 - T_{entry}$, y se retiene activa mientras ninguna supere $1 - T_{exit}$.
   - **Disparo de Alerta**: Si `EnableConfluenceAlert` está activo, `(isBullishOptionsConfluence && deltaSum >= ConfluenceMinDelta)` o `(isBearishOptionsConfluence && deltaSum <= -ConfluenceMinDelta)`, y además `(!ConfluenceRequiresVolume || vol1Sum >= HudVelocityAlertThreshold1)`.
+  - **Invalidación Inmediata por Cinta**: Si `deltaSum <= 0.0` durante confluencia alcista o `deltaSum >= 0.0` durante bajista, el fondo dinámico se apaga de inmediato.
+- **Destello Visual en HUD**: Si `EnableHudAlertFlash == true`, las celdas V1/V2 resaltan con `"VOL 🔔 /"` en tono dorado durante `2.0s`, y el pie del HUD muestra centrado `"⚡ CONFLUENCIA ALCISTA ⚡"` o `"⚡ CONFLUENCIA BAJISTA ⚡"` durante `2.5s` sin ocultar el estado de conexión de TOS en la esquina derecha.
 
 ---
 
@@ -194,20 +202,34 @@ El sistema coordina **5 contextos de ejecución concurrentes**:
 2. **Hilo de Timer de Muestreo (`_optionsPollTimer` -> `OnOptionsPollTimerElapsed`, cada `500ms`)**: Lee `TosRtdClient.Values` (`ConcurrentDictionary`), gestiona suscripciones RTD y encola en `_optionsSnapshotsQueue` bajo `lock (_dataLock)`.
 3. **Hilo de Renderizado de Quantower (`OnPaintChart` / Mouse Events)**: Purga y lee `_tapeTicksQueue` y `_optionsSnapshotsQueue` bajo `lock (_dataLock)` y dibuja en el `Graphics` del gráfico.
 4. **Hilo STA de Ventana Flotante (`_floatingHudThread`)**: Creado en `StartFloatingHud()` bajo `lock (s_FloatingHudGlobalLock)` con `ApartmentState.STA` e `IsBackground = true`. Ejecuta `Application.Run(new ApplicationContext(form))` con su propio `System.Windows.Forms.Timer` de `50ms` (`20 FPS`) que invoca `PaintHudFloating` -> `RenderHud(..., isFloating: true)`.
-5. **Hilo STA Compartido COM RTD (`TOS_RTD_SHARED_COM` / `ComThreadLoop`)**: Único por `AppDomain` (`AppDomain.CurrentDomain.GetData("TOS_RTD_ENGINE_DICT")`), con `ApartmentState.STA`, bucle de `100ms` que ejecuta `Application.DoEvents()`, procesa hasta 100 desuscripciones (`_unsubscribeQueue` -> `UnsubscribeTopicInternal`) y 100 suscripciones (`_subscribeQueue` -> `SubscribeTopicInternal`) por iteración e invoca `_rtdServer.RefreshData(ref topicCount)` (`RefreshRtdTopics`).
+5. **Hilo STA Compartido COM RTD (`TOS_RTD_SHARED_COM` / `ComThreadLoop`)**: Único por `AppDomain` (`AppDomain.CurrentDomain.GetData("TOS_RTD_ENGINE_DICT")`), con `ApartmentState.STA`, bucle continuo de resiliencia (reconexión cada `2000ms` vía `TryConnectServer` si TOS no está disponible o cae en ejecución), sondeo activo de `_rtdServer.Heartbeat()` cada `3.0s`, watchdog de inactividad de flujo de datos (desconexión y re-suscripción automática si transcurren más de `30s` sin datos teniendo tópicos suscritos, protegiendo ante reconexiones de internet silenciosas de TOS), detección de caídas RPC (`0x800706BA` / `0x80010108` o 3 fallos consecutivos), limpieza segura de instancias COM (`CleanUpServerObject`), re-suscripción automática de todos los tópicos activos (`RequeueAllActiveSubscriptions`), bombeo `Application.DoEvents()`, procesamiento de hasta 100 desuscripciones (`_unsubscribeQueue` -> `UnsubscribeTopicInternal`) y 100 suscripciones (`_subscribeQueue` -> `SubscribeTopicInternal`) por iteración e invocación de `_rtdServer.RefreshData(ref topicCount)` (`RefreshRtdTopics`).
 
-### 4.2 Ciclo de Vida (`OnInit` / `OnClear` / `Dispose`)
+### 4.2 Ciclo de Vida y Resiliencia (`OnInit` / `OnUpdate` / `OnClear` / `Dispose`)
+Para evitar la pérdida de telemetría y el cierre involuntario del HUD flotante cuando Quantower recarga datos tras una pérdida/reconexión de red (donde Quantower invoca `OnClear()` pero **nunca** re-invoca `OnInit()`), el sistema implementa una arquitectura desacoplada de ciclo de vida (SPEC-012):
+- **`EnsureIndicatorHealthy()`**:
+  - Guardia periódica invocada desde `OnInit()`, `OnUpdate(UpdateArgs args)`, `OnPaintChart()`, `OnClear()` y desde el timer de `FloatingHudForm` (`50ms`).
+  - Resuelve el símbolo activo mediante `GetActiveSymbol()` (`Symbol ?? HistoricalData?.Symbol`) y mantiene seguimiento por referencia (`_subscribedSymbol`). Si Quantower reemplaza la instancia del símbolo tras reconectar el feed del broker, o tras un `OnClear()`, desuscribe la instancia anterior y suscribe la nueva atómicamente a `NewLast` (`EnsureTapeHooked`).
+  - Preserva el nombre del instrumento en `_lastKnownSymbolName` para evitar que el footer del HUD quede con texto huérfano (`→ SPX`).
+  - Si `FloatingHud == true`, verifica si la ventana existe y sigue viva; de lo contrario la reconstruye (`StartFloatingHud`), y si está viva sincroniza la referencia del indicador (`SetIndicator(this)`).
+  - Si `ShowOptionsRow == true`, verifica que el timer `_optionsPollTimer` esté instanciado y corriendo, y que el cliente RTD `_rtdClient` esté conectado y activo.
 - **`OnInit()`**:
   - Restaura `_customHudX` / `_customHudY` si `CustomHudX >= 0` / `CustomHudY >= 0`.
-  - Suscribe `CurrentChart.MouseDown`, `MouseMove`, `MouseUp` y `Symbol.NewLast`.
-  - Si `FloatingHud && ShowHud`, lanza `StartFloatingHud()`.
-  - Si `ShowOptionsRow == true`, resuelve `InstrumentPreset.GetByName(GexUnderlying)`, inicia `TosRtdClient`, suscribe `LAST`, `MARK`, `CLOSE` del subyacente y arranca el timer `_optionsPollTimer` (`500ms`).
+  - Suscribe `CurrentChart.MouseDown`, `MouseMove`, `MouseUp`.
+  - Invoca `EnsureIndicatorHealthy()` para arrancar cinta, opciones y ventana flotante de manera unificada.
+- **`OnUpdate(UpdateArgs args)`**:
+  - Invocado por Quantower en cada actualización de barra o tick histórico/realtime; ejecuta `EnsureIndicatorHealthy()`.
 - **`OnClear()`**:
-  - Invoca `StopFloatingHud()` y `FloatingHudForm.CloseAllFormsForIndicator(this)`.
-  - Desuscribe `MouseDown`, `MouseMove`, `MouseUp` y `Symbol.NewLast`.
-  - Vacía `_tapeTicksQueue` y `_optionsSnapshotsQueue` bajo `lock (_dataLock)`.
+  - Responsabilidad acotada: vacía `_tapeTicksQueue` y `_optionsSnapshotsQueue` bajo `lock (_dataLock)`.
+  - Resetea banderas transitorias de baseline (`_isChainBaselineEstablished = false`, `_chainSubscribedTimeUtc = DateTime.MinValue`).
+  - **No destruye** la ventana flotante ni el timer ni el cliente RTD.
+  - Invoca `base.OnClear()` y `EnsureIndicatorHealthy()`.
+- **`Dispose()`**:
+  - Invocado exclusivamente cuando el usuario elimina el indicador del gráfico.
+  - Detiene y cierra definitivamente la ventana flotante (`StopFloatingHud()`, `FloatingHudForm.CloseAllFormsForIndicator(this)`).
+  - Desuscribe `MouseDown`, `MouseMove`, `MouseUp` de `CurrentChart` y `Symbol.NewLast -= OnSymbolNewLast`.
   - Detiene y libera `_optionsPollTimer` (`Stop()` + `Dispose()`).
-  - Libera `_rtdClient?.Dispose()` (el cual ejecuta `ClearAll()` decrementando `_topicRefCounts` y, si `_activeClientInstances <= 0`, agenda `_idleGraceTimer` de `5000ms` hacia estado `"Idle (COM Thread alive)"`).
+  - Libera `_rtdClient?.Dispose()`.
+  - Anula variables y llama a `base.Dispose()`.
 
 ---
 
@@ -216,11 +238,11 @@ El sistema coordina **5 contextos de ejecución concurrentes**:
 ### 5.1 Dimensionamiento y Posicionamiento (`RenderHud`)
 - **Escala**: `scale = (float)HudScale`.
 - **Ancho**: `hudWidth = HudWidth * scale`.
-- **Alto**: Si `ShowOptionsRow == true`, `hudHeight = HudHeight * scale` (dividido en 2 filas iguales de `hudHeight / 2`); si `ShowOptionsRow == false`, `hudHeight = (HudHeight / 2f) * scale` (1 sola fila).
+- **Alto**: `baseHudHeight = ShowOptionsRow ? ((float)HudHeight * scale) : ((float)HudHeight / 2f * scale)`. Se añade la barra de pie de página (`footerHeight = 28f * scale`), resultando en `hudHeight = baseHudHeight + footerHeight`. Las métricas ocupan `rowHeight = baseHudHeight / (ShowOptionsRow ? 2f : 1f)` garantizando el 100% de espacio a los valores principales.
 - **Coordenadas `(hudX, hudY)`**:
-  - Si `isFloating == true`: `(0, 0)` relativo al área cliente de `FloatingHudForm`.
+  - Si `isFloating == true`: `(0, 0)` relativo al área cliente de `FloatingHudForm` (cuyo alto `ClientSize.Height` incluye `footerHeight`).
   - Si tiene posición manual arrastrada (`_customHudX` / `_customHudY`): acotada dentro de los límites de `chartBounds` (`Math.Max(chartBounds.Left, Math.Min(..., chartBounds.Right - hudWidth))`).
-  - Por defecto (Auto): `hudX = chartBounds.Right - HudMarginX - hudWidth`, `hudY = chartBounds.Bottom - HudMarginY - hudHeight`.
+  - Por defecto (Auto): acotada dentro de `chartBounds` mediante `hudX = Math.Max(chartBounds.Left, Math.Min((chartBounds.Right - HudMarginX) - hudWidth, chartBounds.Right - hudWidth))` y `hudY = Math.Max(chartBounds.Top, Math.Min((chartBounds.Bottom - HudMarginY) - hudHeight, chartBounds.Bottom - hudHeight))`.
 
 ### 5.2 Capas Gráficas GDI+ del HUD
 1. **Fondo Redondeado y Modo Camaleón**:
@@ -228,11 +250,17 @@ El sistema coordina **5 contextos de ejecución concurrentes**:
    - Si `EnableDynamicBackground == true`: cuando hay confluencia alcista (`isBullishOptionsConfluence && deltaSum > 0`), mezcla `40% HudBgColor + 60% AskColor`; cuando hay confluencia bajista (`isBearishOptionsConfluence && deltaSum < 0`), mezcla `40% HudBgColor + 60% BidColor`.
    - Relleno sólido con opacidad `alpha = (int)(255 * (HudOpacity / 100f))` + `LinearGradientBrush` vertical suave (`30 * (HudOpacity / 100f)`) del color direccional del Delta (`AskColor`, `BidColor` o `Color.Gray`).
 2. **Borde y Separadores**:
-   - Borde de `2px` azul celeste (`Color.FromArgb(220, 0, 180, 255)`) durante arrastre (`_isDraggingHud`), o `1px` `BorderColor` en reposo.
-   - 3 divisores verticales (`colWidth = hudWidth / 4f`) y 1 divisor horizontal central si `ShowOptionsRow == true`.
+   - Borde en ambos modos (gráfico y ventana flotante): en reposo es de `1.5px` con `BorderColor` por defecto `#ADADAD` (`Color.FromArgb(173, 173, 173)` con `alpha = 150 * (HudOpacity / 100f)`), y durante clic/arrastre (`_isDraggingHud`) sube a `2px` iluminándose en color plomo (`Color.FromArgb(220, 160, 165, 175)`). En modo flotante el contorno se traza con margen interno de `1px` para evitar recorte por `Form.Region`.
+   - 3 divisores verticales (`colWidth = hudWidth / 4f`) terminando en `hudY + baseHudHeight - 5f * scale`, 1 divisor horizontal central si `ShowOptionsRow == true`, y 1 divisor horizontal superior del footer en `hudY + baseHudHeight`.
 3. **Tipografía Adaptativa (`DrawAutoFitText`)**:
    - Fuentes `"Segoe UI"` escaladas proporcionalmente. Si el texto del valor supera el ancho de la celda (`maxValueWidth`), `DrawAutoFitText` reduce iterativamente el tamaño de fuente en pasos de `1f * scale` (hasta un mínimo de `8f * scale`), liberando cada `Font` intermedia con `font.Dispose()`.
 4. **Celdas de Datos (4 Columnas x 2 Filas)**:
+   - Fila 1 (Cinta): `DELTA / {int}s`, `VOL / {int}s`, `VOL / {int2}s`, `VOL / {m}m`.
+   - Fila 2 (Opciones 0DTE): `KINETIC / {int}s`, `GEX / {int}s`, `DEX / {int}s`, `VANNA / {int}s`.
+5. **Barra de Estado Inferior (Footer Status Bar - SPEC-008)**:
+   - **Izquierda**: Configuración activa: `{ChartSymbol} → {GexUnderlying} · ATM {Strike}` (o `{ChartSymbol} · Tape Only` si `ShowOptionsRow == false`).
+   - **Derecha**: Salud TOS RTD: `● TOS ({TopicCount} top) · {sec:0.0}s` (Verde esmeralda), `▲ TOS ({TopicCount} top) · {sec:0}s` (Ámbar si > 45s), `● Syncing strikes...` (Naranja si suscribiendo), u `○ Reconnecting (2s)...` (Rojo si caído).
+   - **Base**: Barrita inferior direccional de Delta (`2f * scale`).
    - **Fila 1 (Cinta)**: `DELTA / {HudDeltaInterval}s`, `VOL / {HudVelocityInterval}s`, `VOL / {HudVelocityInterval2}s`, `VOL / {HudAvgVolMinutes}m`.
    - **Fila 2 (Opciones, si `ShowOptionsRow`)**: `KINETIC / {KineticIntervalSeconds}s`, `GEX / {GexIntervalSeconds}s`, `DEX / {DexIntervalSeconds}s`, `VANNA / {VannaIntervalSeconds}s`.
 5. **Barra Inferior de Polaridad**:
@@ -251,55 +279,54 @@ El sistema coordina **5 contextos de ejecución concurrentes**:
 
 ## 6. Parámetros de Configuración (`[InputParameter]` y `Settings`)
 
-Definidos en [`VelocityHubIndicator.cs`](../VelocityHubIndicator.cs):
+Definidos en [`VelocityHubIndicator.cs`](../VelocityHubIndicator.cs) y organizados en **6 bloques visuales** mediante `SettingItemSeparatorGroup`:
 
-| Categoría / Texto en UI | Propiedad C# | `SortIndex` | Tipo | Valor por Defecto | Rango / Notas |
-| :--- | :--- | :---: | :--- | :--- | :--- |
-| `1. HUD \| Mostrar HUD` | `ShowHud` | `10` | `bool` | `true` | Sincroniza `SyncFloatingHudState()` |
-| `1. HUD \| Modo Flotante (Fuera del Gráfico)` | `FloatingHud` | `11` | `bool` | `false` | Lanza/detiene `FloatingHudForm` |
-| `1. HUD \| Flotante Siempre Visible (TopMost)` | `FloatingHudTopMost` | `12` | `bool` | `true` | Actualiza `TopMost` en vivo |
-| `1. HUD \| Mostrar Fila Opciones (GEX/KINETIC)` | `ShowOptionsRow` | `15` | `bool` | `true` | Activa cliente RTD y 2da fila |
-| `1. HUD \| Intervalo Delta (s)` | `HudDeltaInterval` | `20` | `int` | `5` | Ventana Delta cinta (s) |
-| `1. HUD \| Intervalo Velocity 1 (s)` | `HudVelocityInterval` | `30` | `int` | `5` | Ventana Volumen 1 (s) |
-| `1. HUD \| Intervalo Velocity 2 (s)` | `HudVelocityInterval2` | `40` | `int` | `60` | Ventana Volumen 2 (s) |
-| `1. HUD \| Minutos Promedio Vol (m)` | `HudAvgVolMinutes` | `45` | `int` | `5` | Ventana Volumen (minutos) |
-| `2. Alertas \| V1: Habilitar` | `EnableHudVelocityAlert1` | `50` | `bool` | `false` | Alerta sonora V1 |
-| `2. Alertas \| V1: Umbral de Volumen` | `HudVelocityAlertThreshold1` | `60` | `int` | `5000` | Umbral Vol 1 |
-| `2. Alertas \| V1: Archivo de Sonido (.wav)` | `HudVelocityAlertCustomSound1` | `70` | `string` | `""` | También expuesto vía `SettingItemFile` (`SortIndex = 70`) |
-| `2. Alertas \| V2: Habilitar` | `EnableHudVelocityAlert2` | `80` | `bool` | `false` | Alerta sonora V2 |
-| `2. Alertas \| V2: Umbral de Volumen` | `HudVelocityAlertThreshold2` | `90` | `int` | `15000` | Umbral Vol 2 |
-| `2. Alertas \| V2: Archivo de Sonido (.wav)` | `HudVelocityAlertCustomSound2` | `95` | `string` | `""` | También expuesto vía `SettingItemFile` (`SortIndex = 100`) |
-| `2. Alertas \| Confluencia: Habilitar` | `EnableConfluenceAlert` | `100` | `bool` | `false` | Alerta de confluencia |
-| `2. Alertas \| Confluencia: % Mínimo de Flujo` | `ConfluenceThreshold` | `101` | `int` | `80` | Porcentaje `0..100` |
-| `2. Alertas \| Confluencia: Delta Mínimo` | `ConfluenceMinDelta` | `102` | `int` | `200` | Delta mínimo requerido |
-| `2. Alertas \| Confluencia: Exigir Alto Vol V1` | `ConfluenceRequiresVolume` | `103` | `bool` | `true` | Exige `Vol1 >= Threshold1` |
-| `2. Alertas \| Confluencia: Archivo de Sonido (.wav)` | `ConfluenceAlertCustomSound` | `104` | `string` | `""` | También expuesto vía `SettingItemFile` (`SortIndex = 105`) |
-| `3. Visual \| Escala` | `HudScale` | `110` | `double` | `1.0` | Rango `0.5` a `3.0` (paso `0.1`) |
-| `3. Visual \| Ancho (Px)` | `HudWidth` | `111` | `int` | `640` | Ancho base en píxeles |
-| `3. Visual \| Alto (Px)` | `HudHeight` | `112` | `int` | `150` | Alto base con 2 filas |
-| `3. Visual \| Margen X (Derecha)` | `HudMarginX` | `113` | `int` | `150` | Margen derecho en modo auto |
-| `3. Visual \| Margen Y (Abajo)` | `HudMarginY` | `114` | `int` | `300` | Margen inferior en modo auto |
-| `3. Visual \| Opacidad (0-100)` | `HudOpacity` | `115` | `int` | `85` | Rango `0.0` a `100.0` (paso `5.0`) |
-| `3. Visual \| Fondo Dinámico (Camaleón)` | `EnableDynamicBackground` | `115` | `bool` | `true` | Tiñe el fondo en confluencia |
-| `3. Visual \| Posición X Manual (-1 = Auto)` | `CustomHudX` | `116` | `int` | `-1` | Rango `-1` a `10000` |
-| `3. Visual \| Color Fondo Base` | `HudBgColor` | `116` | `Color` | `ARGB(220, 12, 14, 18)` | Fondo oscuro base |
-| `3. Visual \| Posición Y Manual (-1 = Auto)` | `CustomHudY` | `117` | `int` | `-1` | Rango `-1` a `10000` |
-| `3. Visual \| Color Positivo (Ask)` | `AskColor` | `117` | `Color` | `ARGB(190, 0, 150, 255)` | Azul alcista |
-| `3. Visual \| Posición X Ventana Flotante (-1 = Auto)` | `FloatingHudX` | `118` | `int` | `-1` | Rango `-1` a `10000` |
-| `3. Visual \| Color Negativo (Bid)` | `BidColor` | `118` | `Color` | `ARGB(190, 255, 50, 50)` | Rojo bajista |
-| `3. Visual \| Posición Y Ventana Flotante (-1 = Auto)` | `FloatingHudY` | `119` | `int` | `-1` | Rango `-1` a `10000` |
-| `3. Visual \| Color Texto Vol 1` | `Vol1Color` | `119` | `Color` | `Color.White` | Texto V1 |
-| `3. Visual \| Color Texto Vol 2` | `Vol2Color` | `120` | `Color` | `Color.White` | Texto V2 |
-| `3. Visual \| Color Texto Avg Vol` | `AvgVolColor` | `121` | `Color` | `RGB(255, 200, 50)` | Texto Vol minutos |
-| `3. Visual \| Color Etiquetas (Ej: DELTA)` | `LabelColor` | `122` | `Color` | `Color.DarkGray` | Etiquetas de celda |
-| `3. Visual \| Color Tiempos (Ej: 60s)` | `TimeColor` | `123` | `Color` | `Color.WhiteSmoke` | Sufijos de tiempo |
-| `3. Visual \| Color Borde` | `BorderColor` | `124` | `Color` | `RGB(100, 100, 120)` | Borde del HUD |
-| `3. Visual \| Color Separadores` | `SeparatorColor` | `125` | `Color` | `RGB(255, 255, 255)` | Líneas divisoras |
-| `4. Opciones \| Símbolo Subyacente` | `GexUnderlying` | `200` | `string` | `"NDX"` | Preset de `InstrumentPreset` |
-| `4. Opciones \| Intervalo KINETIC (s)` | `KineticIntervalSeconds` | `201` | `int` | `60` | Ventana KINETIC (s) |
-| `4. Opciones \| Intervalo GEX (s)` | `GexIntervalSeconds` | `202` | `int` | `60` | Ventana GEX (s) |
-| `4. Opciones \| Intervalo DEX (s)` | `DexIntervalSeconds` | `203` | `int` | `60` | Ventana DEX (s) |
-| `4. Opciones \| Intervalo VANNA (s)` | `VannaIntervalSeconds` | `204` | `int` | `60` | Ventana VANNA (s) |
+| Bloque (`SeparatorGroup`) | Texto en UI | Propiedad C# | `SortIndex` | Tipo | Valor por Defecto | Notas |
+| :--- | :--- | :--- | :---: | :--- | :--- | :--- |
+| `1. General y Modo del HUD` | `Mostrar Fila Opciones (GEX/KINETIC)` | `ShowOptionsRow` | `11` | `bool` | `true` | Activa cliente RTD y 2da fila |
+| `1. General y Modo del HUD` | `Modo Flotante (Fuera del Gráfico)` | `FloatingHud` | `12` | `bool` | `false` | Lanza/detiene `FloatingHudForm` |
+| `1. General y Modo del HUD` | `Flotante Siempre Visible (TopMost)` | `FloatingHudTopMost` | `13` | `bool` | `true` | Actualiza `TopMost` en vivo |
+| `2. Flujo de Cinta (Fila 1)` | `Intervalo Delta (s)` | `HudDeltaInterval` | `20` | `int` | `5` | Ventana Delta cinta (s) |
+| `2. Flujo de Cinta (Fila 1)` | `Intervalo Velocity 1 (s)` | `HudVelocityInterval` | `21` | `int` | `5` | Ventana Volumen 1 (s) |
+| `2. Flujo de Cinta (Fila 1)` | `Intervalo Velocity 2 (s)` | `HudVelocityInterval2` | `22` | `int` | `60` | Ventana Volumen 2 (s) |
+| `2. Flujo de Cinta (Fila 1)` | `Minutos Promedio Vol (m)` | `HudAvgVolMinutes` | `23` | `int` | `5` | Ventana Volumen (minutos) |
+| `3. Opciones 0DTE (Fila 2)` | `Símbolo Subyacente` | `GexUnderlying` | `50` | `string` | `"NDX"` | Preset de `InstrumentPreset` |
+| `3. Opciones 0DTE (Fila 2)` | `Intervalo KINETIC (s)` | `KineticIntervalSeconds` | `51` | `int` | `60` | Ventana KINETIC (s) |
+| `3. Opciones 0DTE (Fila 2)` | `Intervalo GEX (s)` | `GexIntervalSeconds` | `52` | `int` | `60` | Ventana GEX (s) |
+| `3. Opciones 0DTE (Fila 2)` | `Intervalo DEX (s)` | `DexIntervalSeconds` | `53` | `int` | `60` | Ventana DEX (s) |
+| `3. Opciones 0DTE (Fila 2)` | `Intervalo VANNA (s)` | `VannaIntervalSeconds` | `54` | `int` | `60` | Ventana VANNA (s) |
+| `4. Alertas y Sonido` | `V1: Habilitar Alerta` | `EnableHudVelocityAlert1` | `70` | `bool` | `false` | Alerta sonora V1 |
+| `4. Alertas y Sonido` | `V1: Umbral de Volumen` | `HudVelocityAlertThreshold1` | `71` | `int` | `5000` | Umbral Vol 1 |
+| `4. Alertas y Sonido` | `V1: Archivo de Sonido (.wav)` | `HudVelocityAlertCustomSound1` | `72` | `SettingItemFile` | `""` | Selector único `.wav` |
+| `4. Alertas y Sonido` | `V2: Habilitar Alerta` | `EnableHudVelocityAlert2` | `80` | `bool` | `false` | Alerta sonora V2 |
+| `4. Alertas y Sonido` | `V2: Umbral de Volumen` | `HudVelocityAlertThreshold2` | `81` | `int` | `15000` | Umbral Vol 2 |
+| `4. Alertas y Sonido` | `V2: Archivo de Sonido (.wav)` | `HudVelocityAlertCustomSound2` | `82` | `SettingItemFile` | `""` | Selector único `.wav` |
+| `4. Alertas y Sonido` | `Confluencia: Habilitar Alerta` | `EnableConfluenceAlert` | `90` | `bool` | `false` | Alerta de confluencia |
+| `4. Alertas y Sonido` | `Confluencia: % Mínimo de Flujo` | `ConfluenceThreshold` | `91` | `int` | `80` | Porcentaje gatillo de entrada `0..100` |
+| `4. Alertas y Sonido` | `Confluencia: % Retención (Banda)` | `ConfluenceRetentionThreshold` | `92` | `int` | `70` | Banda de histéresis `60..75` (paso `5`) |
+| `4. Alertas y Sonido` | `Confluencia: Delta Mínimo` | `ConfluenceMinDelta` | `93` | `int` | `200` | Delta mínimo requerido |
+| `4. Alertas y Sonido` | `Confluencia: Exigir Alto Vol V1` | `ConfluenceRequiresVolume` | `94` | `bool` | `true` | Exige `Vol1 >= Threshold1` |
+| `4. Alertas y Sonido` | `Confluencia: Archivo de Sonido (.wav)` | `ConfluenceAlertCustomSound` | `95` | `SettingItemFile` | `""` | Selector único `.wav` |
+| `4. Alertas y Sonido` | `Alertas: Cooldown (s)` | `AlertCooldownSeconds` | `96` | `int` | `5` | Enfriamiento entre alertas (s) |
+| `4. Alertas y Sonido` | `Alertas: Destello Visual en HUD` | `EnableHudAlertFlash` | `97` | `bool` | `true` | Resalte dorado y 🔔 temporal |
+| `4. Tamaño y Posición del HUD` | `Escala` | `HudScale` | `110` | `double` | `0.60` | Rango `0.50` a `1.00` (paso `0.05`) |
+| `4. Tamaño y Posición del HUD` | `Ancho (Px)` | `HudWidth` | `111` | `int` | `640` | Ancho base en píxeles |
+| `4. Tamaño y Posición del HUD` | `Alto (Px)` | `HudHeight` | `112` | `int` | `150` | Alto base con 2 filas |
+| `4. Tamaño y Posición del HUD` | `Opacidad (0-100)` | `HudOpacity` | `113` | `int` | `85` | Rango `0.0` a `100.0` (paso `5.0`) |
+| `4. Tamaño y Posición del HUD` | `Margen X (Derecha)` | `HudMarginX` | `114` | `int` | `450` | Margen derecho en modo auto |
+| `4. Tamaño y Posición del HUD` | `Margen Y (Abajo)` | `HudMarginY` | `115` | `int` | `290` | Margen inferior en modo auto |
+| `5. Colores y Tema Visual` | `Fondo Dinámico (Camaleón)` | `EnableDynamicBackground` | `130` | `bool` | `true` | Tiñe el fondo en confluencia |
+| `5. Colores y Tema Visual` | `Color Fondo Base` | `HudBgColor` | `131` | `Color` | `ARGB(220, 12, 14, 18)` | Fondo oscuro base |
+| `5. Colores y Tema Visual` | `Color Borde` | `BorderColor` | `132` | `Color` | `#ADADAD` (`RGB(173, 173, 173)`) | Borde del HUD (`1.5px` reposo / `2px` arrastre) |
+| `6. Colores y Tema Visual` | `Color Separadores` | `SeparatorColor` | `133` | `Color` | `RGB(255, 255, 255)` | Líneas divisoras |
+| `6. Colores y Tema Visual` | `Color Positivo (Ask)` | `AskColor` | `134` | `Color` | `ARGB(190, 0, 150, 255)` | Azul alcista |
+| `6. Colores y Tema Visual` | `Color Negativo (Bid)` | `BidColor` | `135` | `Color` | `ARGB(190, 255, 50, 50)` | Rojo bajista |
+| `6. Colores y Tema Visual` | `Color Texto Vol 1` | `Vol1Color` | `136` | `Color` | `Color.White` | Texto V1 |
+| `6. Colores y Tema Visual` | `Color Texto Vol 2` | `Vol2Color` | `137` | `Color` | `Color.White` | Texto V2 |
+| `6. Colores y Tema Visual` | `Color Texto Avg Vol` | `AvgVolColor` | `138` | `Color` | `RGB(255, 200, 50)` | Texto Vol minutos |
+| `6. Colores y Tema Visual` | `Color Etiquetas (Ej: DELTA)` | `LabelColor` | `139` | `Color` | `Color.DarkGray` | Etiquetas de celda |
+| `6. Colores y Tema Visual` | `Color Tiempos (Ej: 60s)` | `TimeColor` | `140` | `Color` | `Color.WhiteSmoke` | Sufijos de tiempo |
+| *(Oculto / Persistencia)* | `CustomHudX`, `CustomHudY`, `FloatingHudX`, `FloatingHudY` | — | — | `int` | `-1` | Serializados con `VisibilityMode.Hidden` |
 
 ---
 
@@ -321,4 +348,3 @@ Definidas en [`VelocityHubIndicator.csproj`](../VelocityHubIndicator.csproj):
 Los siguientes comportamientos existen en la línea base actual y se preservan tal cual hasta que se aborden mediante Specs individuales de Nivel 2:
 - **Purga de `_optionsSnapshotsQueue` dependiente del renderizado**: La cola de instantáneas de opciones (`_optionsSnapshotsQueue`) se desencola dentro de `RenderHud` (cuando `ShowHud == true`).
 - **Reactividad al cambiar `GexUnderlying` o `ShowOptionsRow` en caliente**: La inicialización del cliente RTD y del timer `_optionsPollTimer` ocurre en `OnInit()`.
-- **Colisión menor de `SortIndex`**: Algunos `[InputParameter]` visuales comparten `SortIndex` (`115..119`) y los `SettingItemFile` de audio se agregan en `Settings` además de las propiedades `string` decoradas con `[InputParameter]`.

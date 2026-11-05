@@ -1,3 +1,4 @@
+using System;
 using System.Runtime.InteropServices;
 
 namespace VelocityHub
@@ -9,6 +10,8 @@ namespace VelocityHub
 		public volatile bool HasUpdate;
 
 		private int _heartbeatInterval = 200;
+
+		public Action OnDisconnectAction;
 
 		public int HeartbeatInterval
 		{
@@ -30,8 +33,22 @@ namespace VelocityHub
 			HasUpdate = true;
 		}
 
+		private int _disconnected;
+
 		public void Disconnect()
 		{
+			HasUpdate = false;
+			if (System.Threading.Interlocked.Exchange(ref _disconnected, 1) != 0)
+			{
+				return;
+			}
+			try
+			{
+				OnDisconnectAction?.Invoke();
+			}
+			catch
+			{
+			}
 		}
 	}
 }
