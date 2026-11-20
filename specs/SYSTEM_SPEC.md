@@ -60,6 +60,7 @@ flowchart LR
     - `AggressorFlag.Buy` -> `+last.Size`
     - `AggressorFlag.Sell` -> `-last.Size`
     - Otro -> `0.0`
+- **Retención (SPEC-020)**: `GetTapeRetentionSeconds()` = máx(`HudVelocityInterval`, `HudVelocityInterval2`, `HudDeltaInterval`, `HudAvgVolMinutes × 60`). **Ninguna purga** (`OnSymbolNewLast`, `RenderHud`, `EvaluateAlertsFromTimer`) puede recortar la cola por debajo de ese periodo; si no, `VOL / 5m` queda truncado.
 
 ### 2.2 Instantánea de Métricas de Opciones (`OptionsMetricSnapshot`)
 Clase interna en [`VelocityHubIndicator.cs`](../VelocityHubIndicator.cs) encolada cada `500ms` en `_optionsSnapshotsQueue` (`Queue<OptionsMetricSnapshot>`) y cacheada en `_latestOptionsSnapshot` (última muestra):
@@ -213,13 +214,16 @@ El sistema coordina **5 contextos de ejecución concurrentes**:
 Para evitar la pérdida de telemetría y el cierre involuntario del HUD flotante cuando Quantower recarga datos tras una pérdida/reconexión de red (donde Quantower invoca `OnClear()` pero **nunca** re-invoca `OnInit()`), el sistema implementa una arquitectura desacoplada de ciclo de vida (SPEC-012):
 - **`EnsureIndicatorHealthy()`**:
   - Guardia periódica invocada desde `OnInit()`, `OnUpdate(UpdateArgs args)`, `OnPaintChart()`, `OnClear()` y desde el timer de `FloatingHudForm` (`50ms`).
-  - Resuelve el símbolo activo mediante `GetActiveSymbol()` (`Symbol ?? HistoricalData?.Symbol`) y mantiene seguimiento por referencia (`_subscribedSymbol`). Si Quantower reemplaza la instancia del símbolo tras reconectar el feed del broker, o tras un `OnClear()`, desuscribe la instancia anterior y suscribe la nueva atómicamente a `NewLast` (`EnsureTapeHooked`).
+  - **SPEC-019**: los enganches ligeros (ratón y cinta) corren primero, bajo `_hookLock`, **fuera** del `_healthLock` pesado (RTD / ventana flotante).
+  - Resuelve el símbolo activo mediante `GetActiveSymbol()` con este orden: `Symbol` → `HistoricalData?.Symbol` → `CurrentChart.Instrument` (propiedad pública del gráfico concreto, leída por reflexión; no está en `IChart`) → último símbolo recordado (`_lastKnownSymbol`). Mantiene seguimiento por referencia (`_subscribedSymbol`). Si cambia la instancia del símbolo (reconexión, `OnClear` o cambio de instrumento del gráfico), desuscribe la anterior y suscribe la nueva a `NewLast` (`EnsureTapeHooked` → `HookTape`); si cambia el **nombre** del instrumento vacía `_tapeTicksQueue`.
+  - Watchdog: sin `NewLast` durante 15 s (mínimo 10 s entre intentos) vuelve a enganchar `NewLast` sobre el símbolo activo. **Nunca** se usa `Core.Instance.GetSymbol(...)` (devuelve instancias de catálogo sin suscripción de cotizaciones).
+  - Respaldo: `UpdateType = OnTick` y `OnUpdate(NewTick)` encola una estimación (`TryIngestFallbackTick`) solo si `NewLast` lleva más de 3 s mudo.
   - Preserva el nombre del instrumento en `_lastKnownSymbolName` para evitar que el footer del HUD quede con texto huérfano (`→ SPX`).
   - Si `FloatingHud == true`, verifica si la ventana existe y sigue viva; de lo contrario la reconstruye (`StartFloatingHud`), y si está viva sincroniza la referencia del indicador (`SetIndicator(this)`).
   - Si `ShowOptionsRow == true`, verifica que el timer `_optionsPollTimer` esté instanciado y corriendo, y que el cliente RTD `_rtdClient` esté conectado y activo.
 - **`OnInit()`**:
   - Restaura `_customHudX` / `_customHudY` si `CustomHudX >= 0` / `CustomHudY >= 0`.
-  - Suscribe `CurrentChart.MouseDown`, `MouseMove`, `MouseUp`.
+  - El enganche de ratón ya no vive aquí: `EnsureChartMouseHooked()` (idempotente, en cada ciclo de `EnsureIndicatorHealthy`) suscribe `MouseDown`, `MouseMove`, `MouseUp` al gráfico actual y desengancha el anterior (SPEC-019).
   - Invoca `EnsureIndicatorHealthy()` para arrancar cinta, opciones y ventana flotante de manera unificada.
 - **`OnUpdate(UpdateArgs args)`**:
   - Invocado por Quantower en cada actualización de barra o tick histórico/realtime; ejecuta `EnsureIndicatorHealthy()`.
@@ -229,9 +233,10 @@ Para evitar la pérdida de telemetría y el cierre involuntario del HUD flotante
   - **No destruye** la ventana flotante ni el timer ni el cliente RTD.
   - Invoca `base.OnClear()` y `EnsureIndicatorHealthy()`.
 - **`Dispose()`**:
-  - Invocado exclusivamente cuando el usuario elimina el indicador del gráfico.
+  - **SPEC-019 — Quantower llama `Dispose()` en recargas (cambio de timeframe/símbolo) y sigue usando la misma instancia** (`OnClear` → `Dispose` → `OnPaintChart` posteriores, sin `OnInit`). Tras `base.Dispose()`, `Symbol` y `HistoricalData` quedan en `null`. Por eso `Dispose` no puede ser terminal: el estado se reconstruye de forma idempotente desde `EnsureIndicatorHealthy()`. Ver [`019-tape-recovery-after-reload-and-network-loss.spec.md`](019-tape-recovery-after-reload-and-network-loss.spec.md).
+  - Se ejecuta también cuando el usuario elimina el indicador del gráfico.
   - Detiene y cierra definitivamente la ventana flotante (`StopFloatingHud()`, `FloatingHudForm.CloseAllFormsForIndicator(this)`).
-  - Desuscribe `MouseDown`, `MouseMove`, `MouseUp` de `CurrentChart` y `Symbol.NewLast -= OnSymbolNewLast`.
+  - Desuscribe `MouseDown`, `MouseMove`, `MouseUp` del gráfico enganchado (`_hookedChart`) y `NewLast -= OnSymbolNewLast`.
   - Detiene y libera `_optionsPollTimer` (`Stop()` + `Dispose()`).
   - Libera `_rtdClient?.Dispose()`.
   - Anula variables y llama a `base.Dispose()`.

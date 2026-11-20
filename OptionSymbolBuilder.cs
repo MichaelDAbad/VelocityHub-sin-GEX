@@ -244,17 +244,6 @@ namespace VelocityHub
 			{
 				symbolRoot = symbolRoot.Substring(1);
 			}
-			if (IsMonthly(expDate))
-			{
-				if (symbolRoot == "SPXW")
-				{
-					symbolRoot = "SPX";
-				}
-				else if (symbolRoot == "NDXP")
-				{
-					symbolRoot = "NDX";
-				}
-			}
 			if (IsVixMonthly(expDate) && symbolRoot == "VIXW")
 			{
 				symbolRoot = "VIX";

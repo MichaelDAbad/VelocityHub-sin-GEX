@@ -58,6 +58,10 @@ namespace VelocityHub
 		public void SetIndicator(VelocityHubIndicator indicator)
 		{
 			if (indicator == null) return;
+			if (!ReferenceEquals(_indicator, indicator))
+			{
+				try { File.AppendAllText(Path.Combine(Path.GetTempPath(), "VelocityHub_Debug.log"), $"{DateTime.Now:HH:mm:ss.fff} [TAPE] HUD rebind i{_indicator?.InstanceId} -> i{indicator.InstanceId}\n"); } catch { }
+			}
 			_indicator = indicator;
 			if (IsHandleCreated && !IsDisposed)
 			{

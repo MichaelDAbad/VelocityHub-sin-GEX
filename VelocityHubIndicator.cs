@@ -382,45 +382,168 @@ namespace VelocityHub
 		{
 			Name = "Velocity HUB";
 			Description = "Monitor de velocidad de cinta en tiempo real con alertas";
+			// SPEC-019: garantizar OnUpdate(NewTick) para el respaldo de cinta.
+			UpdateType = IndicatorUpdateType.OnTick;
+			TapeDiagLog("ctor");
+		}
+
+		// SPEC-019: diagnóstico de cinta (contadores y log con límite de frecuencia).
+		private static int s_instanceCounter;
+		internal readonly int InstanceId = System.Threading.Interlocked.Increment(ref s_instanceCounter);
+		private Symbol _lastKnownSymbol;
+		private bool _diagPaintLogged;
+		private long _diagNewLastCount;
+		private long _diagFallbackCount;
+		private long _diagOnUpdateTickCount;
+		private long _diagOnUpdateCount;
+		private DateTime _diagLastLogUtc = DateTime.MinValue;
+
+		// Diagnóstico de cinta desactivado por defecto. Para activarlo: variable de entorno VELOCITYHUB_TAPE_DIAG=1 (y reiniciar Quantower).
+		private static readonly bool s_tapeDiagEnabled = Environment.GetEnvironmentVariable("VELOCITYHUB_TAPE_DIAG") == "1";
+
+		private void TapeDiagLog(string message)
+		{
+			if (!s_tapeDiagEnabled) return;
+			try { File.AppendAllText(Path.Combine(Path.GetTempPath(), "VelocityHub_Debug.log"), $"{DateTime.Now:HH:mm:ss.fff} [TAPE] i{InstanceId} {message}\n"); } catch { }
+		}
+
+		private int _diagQueueCount()
+		{
+			lock (_dataLock) { return _tapeTicksQueue.Count; }
+		}
+
+		private void TapeDiagPeriodic(Symbol active)
+		{
+			if (!s_tapeDiagEnabled) return;
+			DateTime now = DateTime.UtcNow;
+			if ((now - _diagLastLogUtc).TotalSeconds < 10.0)
+			{
+				return;
+			}
+			_diagLastLogUtc = now;
+			long lastTick = System.Threading.Interlocked.Read(ref _lastTapeTickUtcTicks);
+			string since = lastTick == 0 ? "never" : (now - new DateTime(lastTick, DateTimeKind.Utc)).TotalSeconds.ToString("0.0") + "s";
+			Symbol hist = HistoricalData?.Symbol;
+			TapeDiagLog($"sym={active?.Name} active#{active?.GetHashCode()} Symbol#{Symbol?.GetHashCode()} Hist#{hist?.GetHashCode()} hooked#{_subscribedSymbol?.GetHashCode()} newLast={System.Threading.Interlocked.Read(ref _diagNewLastCount)} onUpdate={System.Threading.Interlocked.Read(ref _diagOnUpdateCount)} onUpdateTick={System.Threading.Interlocked.Read(ref _diagOnUpdateTickCount)} fallback={System.Threading.Interlocked.Read(ref _diagFallbackCount)} sinceLastNewLast={since} queue={_diagQueueCount()} updateType={UpdateType}");
 		}
 
 		private long _lastTapeTickUtcTicks;
-		private Symbol _hookedSourceSymbol;
 		private DateTime _lastTapeRehookUtc = DateTime.MinValue;
+		private DateTime _fallbackBarTime = DateTime.MinValue;
+		private double _fallbackBarVolume;
+		private double _fallbackLastClose;
+
+		private System.Reflection.PropertyInfo _chartInstrumentProp;
+		private Type _chartInstrumentPropType;
+
+		private Symbol GetChartInstrumentSymbol()
+		{
+			try
+			{
+				object chart = CurrentChart;
+				if (chart == null) return null;
+				Type type = chart.GetType();
+				if (_chartInstrumentProp == null || _chartInstrumentPropType != type)
+				{
+					_chartInstrumentProp = type.GetProperty("Instrument", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance);
+					_chartInstrumentPropType = type;
+				}
+				return _chartInstrumentProp?.GetValue(chart) as Symbol;
+			}
+			catch
+			{
+				return null;
+			}
+		}
 
 		private Symbol GetActiveSymbol()
 		{
 			// SPEC-014: tras una reconexión de Quantower, Symbol/HistoricalData.Symbol pueden quedar como
 			// instancias obsoletas que ya no emiten NewLast. El gráfico y el Core conservan la instancia viva.
-			Symbol candidate = Symbol;
-			if (candidate == null) candidate = HistoricalData?.Symbol;
+			// SPEC-019: Quantower llama Dispose() y sigue usando la instancia; tras base.Dispose() Symbol/HistoricalData
+			// pueden ser null. Se recuerda el último símbolo válido para poder re-enganchar la cinta.
+			Symbol candidate = null;
+			try { candidate = Symbol; } catch { }
+			if (candidate == null) { try { candidate = HistoricalData?.Symbol; } catch { } }
+			// Instrument del gráfico (símbolo vivo que sigue los cambios de instrumento aunque esta instancia esté "disposed").
+			if (candidate == null) { candidate = GetChartInstrumentSymbol(); }
+			if (candidate != null) { _lastKnownSymbol = candidate; }
+			else { candidate = _lastKnownSymbol; }
 			return candidate;
-		}
-
-		private Symbol ResolveLiveSymbol(Symbol symbol)
-		{
-			if (symbol == null) return null;
-			try
-			{
-				Symbol live = Core.Instance.GetSymbol(symbol.CreateInfo());
-				if (live != null) return live;
-			}
-			catch
-			{
-			}
-			return symbol;
 		}
 
 		private void HookTape(Symbol symbol)
 		{
+			// SPEC-019: se engancha siempre a la instancia viva del gráfico (nunca a un símbolo de catálogo).
 			if (_subscribedSymbol != null)
 			{
 				try { _subscribedSymbol.NewLast -= OnSymbolNewLast; } catch { }
+				if (!string.Equals(_subscribedSymbol.Name, symbol.Name, StringComparison.OrdinalIgnoreCase))
+				{
+					// Cambio de instrumento: los ticks del anterior no deben mezclarse con el nuevo.
+					lock (_dataLock)
+					{
+						_tapeTicksQueue.Clear();
+					}
+					_fallbackBarTime = DateTime.MinValue;
+					_fallbackLastClose = 0.0;
+					TapeDiagLog($"Symbol changed {_subscribedSymbol.Name} -> {symbol.Name}");
+				}
 			}
 			_subscribedSymbol = symbol;
 			try { _subscribedSymbol.NewLast -= OnSymbolNewLast; } catch { }
 			_subscribedSymbol.NewLast += OnSymbolNewLast;
 			_lastTapeRehookUtc = DateTime.UtcNow;
+			_lastKnownSymbolName = symbol.Name ?? _lastKnownSymbolName;
+			TapeDiagLog($"HookTape -> {symbol.Name} #{symbol.GetHashCode()}");
+		}
+
+		private void TryIngestFallbackTick(UpdateArgs args)
+		{
+			System.Threading.Interlocked.Increment(ref _diagOnUpdateCount);
+			if (args.Reason == UpdateReason.NewTick)
+			{
+				System.Threading.Interlocked.Increment(ref _diagOnUpdateTickCount);
+			}
+			// SPEC-019: respaldo cuando Symbol.NewLast está mudo pero el gráfico sigue recibiendo ticks.
+			if (args.Reason != UpdateReason.NewTick || Count == 0)
+			{
+				return;
+			}
+			long lastTick = System.Threading.Interlocked.Read(ref _lastTapeTickUtcTicks);
+			if (lastTick != 0 && (DateTime.UtcNow - new DateTime(lastTick, DateTimeKind.Utc)).TotalSeconds < 3.0)
+			{
+				_fallbackBarTime = DateTime.MinValue;
+				return;
+			}
+			double close = Close();
+			double barVolume = Volume();
+			DateTime barTime = Time();
+			double size;
+			if (_fallbackBarTime == barTime && barVolume >= _fallbackBarVolume)
+			{
+				size = barVolume - _fallbackBarVolume;
+			}
+			else
+			{
+				size = (_fallbackBarTime == DateTime.MinValue) ? 0.0 : barVolume;
+			}
+			double signedDelta = 0.0;
+			if (_fallbackLastClose > 0.0)
+			{
+				signedDelta = (close > _fallbackLastClose) ? size : ((close < _fallbackLastClose) ? (0.0 - size) : 0.0);
+			}
+			_fallbackBarTime = barTime;
+			_fallbackBarVolume = barVolume;
+			_fallbackLastClose = close;
+			if (size > 0.0)
+			{
+				System.Threading.Interlocked.Increment(ref _diagFallbackCount);
+				lock (_dataLock)
+				{
+					_tapeTicksQueue.Enqueue(new Tuple<DateTime, double, double>(DateTime.UtcNow, size, signedDelta));
+				}
+			}
 		}
 
 		private void EnsureTapeHooked()
@@ -428,6 +551,11 @@ namespace VelocityHub
 			Symbol activeSymbol = GetActiveSymbol();
 			if (activeSymbol == null)
 			{
+				if ((DateTime.UtcNow - _diagLastLogUtc).TotalSeconds >= 10.0)
+				{
+					_diagLastLogUtc = DateTime.UtcNow;
+					TapeDiagLog("activeSymbol == null (Symbol/HistoricalData sin símbolo y sin símbolo recordado)");
+				}
 				return;
 			}
 			if (!string.IsNullOrEmpty(activeSymbol.Name))
@@ -435,32 +563,103 @@ namespace VelocityHub
 				_lastKnownSymbolName = activeSymbol.Name;
 			}
 
+			TapeDiagPeriodic(activeSymbol);
 			DateTime now = DateTime.UtcNow;
 			long lastTick = System.Threading.Interlocked.Read(ref _lastTapeTickUtcTicks);
-			// SPEC-014: watchdog de cinta. Si no llegan ticks en 15 s (reconexión de red / reinicio), se re-resuelve y re-engancha.
-			bool tapeStale = _subscribedSymbol != null
-				&& (now - (lastTick == 0 ? _lastTapeRehookUtc : new DateTime(lastTick, DateTimeKind.Utc))).TotalSeconds > 15.0
-				&& (now - _lastTapeRehookUtc).TotalSeconds > 10.0;
-
-			if (_subscribedSymbol == null || !ReferenceEquals(_hookedSourceSymbol, activeSymbol) || tapeStale)
+			// SPEC-019: re-enganche inmediato si no hay enganche o cambió la instancia activa del gráfico.
+			if (_subscribedSymbol == null || !ReferenceEquals(_subscribedSymbol, activeSymbol))
 			{
-				_hookedSourceSymbol = activeSymbol;
-				Symbol target = ResolveLiveSymbol(activeSymbol);
-				HookTape(target);
+				HookTape(activeSymbol);
+				return;
+			}
+
+			// Watchdog: sin ticks en 15 s (reconexión / recarga), se re-engancha y se renueva la suscripción de Last.
+			bool tapeStale = (now - (lastTick == 0 ? _lastTapeRehookUtc : new DateTime(lastTick, DateTimeKind.Utc))).TotalSeconds > 15.0
+				&& (now - _lastTapeRehookUtc).TotalSeconds > 10.0;
+			if (tapeStale)
+			{
+				HookTape(activeSymbol);
 			}
 		}
 
 		private readonly object _healthLock = new object();
 
+		private readonly object _hookLock = new object();
+		private volatile string _healthStage = "idle";
+		private long _healthEnterTicks;
+		private DateTime _lastBusyLogUtc = DateTime.MinValue;
+		private IChart _hookedChart;
+
+		private void EnsureChartMouseHooked()
+		{
+			// SPEC-019: el enganche de ratón debe sobrevivir a cambios de timeframe / recargas (OnInit puede ver CurrentChart == null).
+			IChart chart = CurrentChart;
+			if (chart == null || ReferenceEquals(_hookedChart, chart))
+			{
+				return;
+			}
+			if (_hookedChart != null)
+			{
+				try
+				{
+					_hookedChart.MouseDown -= OnChartMouseDown;
+					_hookedChart.MouseMove -= OnChartMouseMove;
+					_hookedChart.MouseUp -= OnChartMouseUp;
+				}
+				catch { }
+			}
+			try
+			{
+				chart.MouseDown -= OnChartMouseDown;
+				chart.MouseMove -= OnChartMouseMove;
+				chart.MouseUp -= OnChartMouseUp;
+				chart.MouseDown += OnChartMouseDown;
+				chart.MouseMove += OnChartMouseMove;
+				chart.MouseUp += OnChartMouseUp;
+				_hookedChart = chart;
+				TapeDiagLog("Mouse hooked");
+			}
+			catch (Exception ex)
+			{
+				TapeDiagLog("Mouse hook error: " + ex.Message);
+			}
+		}
+
 		internal void EnsureIndicatorHealthy()
 		{
+			// SPEC-019: enganches ligeros (cinta y ratón) fuera del bloqueo pesado, para que nada los bloquee.
+			if (System.Threading.Monitor.TryEnter(_hookLock))
+			{
+				try
+				{
+					EnsureChartMouseHooked();
+					EnsureTapeHooked();
+				}
+				catch (Exception ex)
+				{
+					TapeDiagLog("Hook error: " + ex.Message);
+				}
+				finally
+				{
+					System.Threading.Monitor.Exit(_hookLock);
+				}
+			}
+
 			// SPEC-013: serializar (se llama desde OnPaintChart, OnUpdate y el hilo flotante) y no propagar excepciones.
 			if (!System.Threading.Monitor.TryEnter(_healthLock))
 			{
+				DateTime nowUtc = DateTime.UtcNow;
+				long enter = System.Threading.Interlocked.Read(ref _healthEnterTicks);
+				if (enter != 0 && (nowUtc - new DateTime(enter, DateTimeKind.Utc)).TotalSeconds > 5.0 && (nowUtc - _lastBusyLogUtc).TotalSeconds > 10.0)
+				{
+					_lastBusyLogUtc = nowUtc;
+					TapeDiagLog($"HEALTH LOCK BUSY {(nowUtc - new DateTime(enter, DateTimeKind.Utc)).TotalSeconds:0}s at stage '{_healthStage}'");
+				}
 				return;
 			}
 			try
 			{
+				System.Threading.Interlocked.Exchange(ref _healthEnterTicks, DateTime.UtcNow.Ticks);
 				EnsureIndicatorHealthyCore();
 			}
 			catch (Exception ex)
@@ -469,14 +668,15 @@ namespace VelocityHub
 			}
 			finally
 			{
+				_healthStage = "idle";
+				System.Threading.Interlocked.Exchange(ref _healthEnterTicks, 0L);
 				System.Threading.Monitor.Exit(_healthLock);
 			}
 		}
-
 		private void EnsureIndicatorHealthyCore()
 		{
-			// 1. Reenganchar cinta si se desenganchó o el símbolo cambió/se reconectó
-			EnsureTapeHooked();
+			// 1. (Cinta y ratón se enganchan en EnsureIndicatorHealthy, fuera de este bloqueo - SPEC-019)
+			_healthStage = "floating-hud";
 
 			// 2. Reactivar HUD flotante si está configurado y se cerró o dispuso
 			if (CurrentChart != null && FloatingHud)
@@ -492,6 +692,7 @@ namespace VelocityHub
 			}
 
 			// 3. Reactivar motor y timer de opciones si está habilitado
+			_healthStage = "options-rtd";
 			if (ShowOptionsRow)
 			{
 				if (_optionsPollTimer == null)
@@ -519,15 +720,9 @@ namespace VelocityHub
 
 		protected override void OnInit()
 		{
+			TapeDiagLog("OnInit");
 			if (CustomHudX >= 0) _customHudX = CustomHudX;
 			if (CustomHudY >= 0) _customHudY = CustomHudY;
-
-			if (CurrentChart != null)
-			{
-				CurrentChart.MouseDown += OnChartMouseDown;
-				CurrentChart.MouseMove += OnChartMouseMove;
-				CurrentChart.MouseUp += OnChartMouseUp;
-			}
 
 			EnsureIndicatorHealthy();
 		}
@@ -536,10 +731,12 @@ namespace VelocityHub
 		{
 			base.OnUpdate(args);
 			EnsureIndicatorHealthy();
+			TryIngestFallbackTick(args);
 		}
 
 		protected override void OnClear()
 		{
+			TapeDiagLog($"OnClear (queue had {_diagQueueCount()})");
 			lock (_dataLock)
 			{
 				_tapeTicksQueue.Clear();
@@ -559,6 +756,9 @@ namespace VelocityHub
 				}
 				_subscribedSymbol = null;
 			}
+			System.Threading.Interlocked.Exchange(ref _lastTapeTickUtcTicks, 0L);
+			_fallbackBarTime = DateTime.MinValue;
+			_fallbackLastClose = 0.0;
 
 			base.OnClear();
 			EnsureIndicatorHealthy();
@@ -566,13 +766,19 @@ namespace VelocityHub
 
 		public override void Dispose()
 		{
+			TapeDiagLog("Dispose");
 			StopFloatingHud();
 			FloatingHudForm.CloseAllFormsForIndicator(this);
-			if (CurrentChart != null)
+			if (_hookedChart != null)
 			{
-				CurrentChart.MouseDown -= OnChartMouseDown;
-				CurrentChart.MouseMove -= OnChartMouseMove;
-				CurrentChart.MouseUp -= OnChartMouseUp;
+				try
+				{
+					_hookedChart.MouseDown -= OnChartMouseDown;
+					_hookedChart.MouseMove -= OnChartMouseMove;
+					_hookedChart.MouseUp -= OnChartMouseUp;
+				}
+				catch { }
+				_hookedChart = null;
 			}
 			if (_subscribedSymbol != null)
 			{
@@ -679,7 +885,11 @@ namespace VelocityHub
 								_floatingForm = form;
 								_isStartingFloatingHud = false;
 							}
-							Application.Run(context);
+							// SPEC-019: si el formulario fue dispuesto antes de arrancar el bucle, no ejecutar Run.
+							if (!form.IsDisposed)
+							{
+								Application.Run(context);
+							}
 						}
 						catch (Exception ex)
 						{
@@ -740,6 +950,7 @@ namespace VelocityHub
 		private void OnSymbolNewLast(Symbol symbol, Last last)
 		{
 			System.Threading.Interlocked.Exchange(ref _lastTapeTickUtcTicks, DateTime.UtcNow.Ticks);
+			System.Threading.Interlocked.Increment(ref _diagNewLastCount);
 			double signedDelta;
 			if (last.AggressorFlag == AggressorFlag.Buy)
 			{
@@ -751,7 +962,15 @@ namespace VelocityHub
 			}
 			lock (_dataLock)
 			{
-				_tapeTicksQueue.Enqueue(new Tuple<DateTime, double, double>(DateTime.UtcNow, last.Size, signedDelta));
+				DateTime nowUtc = DateTime.UtcNow;
+				_tapeTicksQueue.Enqueue(new Tuple<DateTime, double, double>(nowUtc, last.Size, signedDelta));
+				// SPEC-019: acotar la cola aunque esta instancia no se esté pintando (gráfico oculto / instancia zombie).
+				double maxWindowSeconds = GetTapeRetentionSeconds() + 5.0;
+				DateTime ingestCutoff = nowUtc.AddSeconds(-maxWindowSeconds);
+				while (_tapeTicksQueue.Count > 0 && _tapeTicksQueue.Peek().Item1 < ingestCutoff)
+				{
+					_tapeTicksQueue.Dequeue();
+				}
 			}
 		}
 
@@ -1275,6 +1494,14 @@ namespace VelocityHub
 			}
 		}
 
+		// SPEC-020: periodo de retención de la cola de cinta = la ventana más larga mostrada o evaluada.
+		private double GetTapeRetentionSeconds()
+		{
+			return Math.Max(
+				Math.Max((double)HudVelocityInterval, (double)HudVelocityInterval2),
+				Math.Max((double)HudDeltaInterval, HudAvgVolMinutes * 60.0));
+		}
+
 		private void EvaluateAlertsFromTimer(DateTime utcNow)
 		{
 			if (!EnableHudVelocityAlert1 && !EnableHudVelocityAlert2 && !EnableConfluenceAlert)
@@ -1282,15 +1509,8 @@ namespace VelocityHub
 				return;
 			}
 
-			DateTime oldestTapeCutoff = utcNow.AddSeconds(-Math.Max(HudVelocityInterval, HudVelocityInterval2));
-			if (EnableConfluenceAlert)
-			{
-				DateTime deltaCutoff = utcNow.AddSeconds(-HudDeltaInterval);
-				if (deltaCutoff < oldestTapeCutoff)
-				{
-					oldestTapeCutoff = deltaCutoff;
-				}
-			}
+			// SPEC-020: no recortar por debajo de la ventana más larga (incluye VOL 5m), o RenderHud pierde datos.
+			DateTime oldestTapeCutoff = utcNow.AddSeconds(-GetTapeRetentionSeconds());
 			while (_tapeTicksQueue.Count > 0 && _tapeTicksQueue.Peek().Item1 < oldestTapeCutoff)
 			{
 				_tapeTicksQueue.Dequeue();
@@ -1502,6 +1722,7 @@ namespace VelocityHub
 		public override void OnPaintChart(PaintChartEventArgs args)
 		{
 			base.OnPaintChart(args);
+			if (!_diagPaintLogged) { _diagPaintLogged = true; TapeDiagLog("first OnPaintChart"); }
 			EnsureIndicatorHealthy();
 			if (!FloatingHud)
 			{
@@ -1962,3 +2183,4 @@ namespace VelocityHub
 		}
 	}
 }
+
