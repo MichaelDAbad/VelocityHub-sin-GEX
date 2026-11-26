@@ -60,7 +60,7 @@ flowchart LR
     - `AggressorFlag.Buy` -> `+last.Size`
     - `AggressorFlag.Sell` -> `-last.Size`
     - Otro -> `0.0`
-- **Retención (SPEC-020)**: `GetTapeRetentionSeconds()` = máx(`HudVelocityInterval`, `HudVelocityInterval2`, `HudDeltaInterval`, `HudAvgVolMinutes × 60`). **Ninguna purga** (`OnSymbolNewLast`, `RenderHud`, `EvaluateAlertsFromTimer`) puede recortar la cola por debajo de ese periodo; si no, `VOL / 5m` queda truncado.
+- **Retención (SPEC-020 / SPEC-023)**: `GetTapeRetentionSeconds()` = máx(`HudVelocityInterval`, `HudVelocityInterval2`, `HudDeltaInterval`). **Ninguna purga** (`OnSymbolNewLast`, `RenderHud`, `EvaluateAlertsFromTimer`) puede recortar la cola por debajo de ese periodo.
 
 ### 2.2 Instantánea de Métricas de Opciones (`OptionsMetricSnapshot`)
 Clase interna en [`VelocityHubIndicator.cs`](../VelocityHubIndicator.cs) encolada cada `500ms` en `_optionsSnapshotsQueue` (`Queue<OptionsMetricSnapshot>`) y cacheada en `_latestOptionsSnapshot` (última muestra):
@@ -69,11 +69,9 @@ Clase interna en [`VelocityHubIndicator.cs`](../VelocityHubIndicator.cs) encolad
 | :--- | :--- | :--- |
 | `TimestampUtc` | `DateTime` | Timestamp UTC de la muestra (`DateTime.UtcNow`). |
 | `KineticCall` / `KineticPut` | `double` | Acumulado Call y Put de **KINETIC** en la cadena de 31 strikes. |
-| `GexCall` / `GexPut` | `double` | Acumulado Call y Put de **GEX** (Gamma Exposure). |
 | `DexCall` / `DexPut` | `double` | Acumulado Call y Put de **DEX** (Delta Exposure). |
 | `VannaCall` / `VannaPut` | `double` | Acumulado Call y Put de **VANNA**. |
 | `KineticEma` | `double` | EMA (`0.1`/`0.9`) del total `KINETIC` (`KineticCall + KineticPut`). |
-| `GexEma` | `double` | EMA (`0.1`/`0.9`) del total `GEX` (`GexCall + GexPut`). |
 | `DexEma` | `double` | EMA (`0.1`/`0.9`) del total `DEX` (`DexCall + DexPut`). |
 | `VannaEma` | `double` | EMA (`0.1`/`0.9`) del total `VANNA` (`VannaCall + VannaPut`). |
 
@@ -114,11 +112,11 @@ Definido en [`InstrumentPreset.cs`](../InstrumentPreset.cs) con 19 configuracion
 ## 3. Fórmulas y Algoritmos Exactos
 
 ### 3.1 Métricas de Velocidad de Cinta (`RenderHud`)
-Dado `utcNow = DateTime.UtcNow`, se definen cuatro marcas de corte temporales y se purgan de `_tapeTicksQueue` todos los ticks anteriores a `min(vel1Cutoff, deltaCutoff, vel2Cutoff, avgVolCutoff)`:
-- **Volumen V1 (`vol1Sum`)**: $\sum \text{Size}$ para ticks con $t \ge \text{utcNow} - \text{HudVelocityInterval}$ (segundos).
-- **Delta (`deltaSum`)**: $\sum \text{SignedDelta}$ para ticks con $t \ge \text{utcNow} - \text{HudDeltaInterval}$ (segundos).
-- **Volumen V2 (`vol2Sum`)**: $\sum \text{Size}$ para ticks con $t \ge \text{utcNow} - \text{HudVelocityInterval2}$ (segundos).
-- **Volumen Minutos (`avgVolSum`)**: $\sum \text{Size}$ para ticks con $t \ge \text{utcNow} - \text{HudAvgVolMinutes}$ (minutos). *(Nota: en `RenderHud` se muestra `FormatVolumeNumber(avgVolSum)` directamente en la cuarta columna de la fila superior).*
+Dado `utcNow = DateTime.UtcNow`, se definen tres marcas de corte temporales y se purgan de `_tapeTicksQueue` todos los ticks anteriores a `min(vel1Cutoff, deltaCutoff, vel2Cutoff)`:
+- **Delta (`deltaSum`)**: $\sum \text{SignedDelta}$ para ticks con $t \ge \text{utcNow} - \text{HudDeltaInterval}$ (segundos). Columna 1.
+- **Volumen V1 (`vol1Sum`)**: $\sum \text{Size}$ para ticks con $t \ge \text{utcNow} - \text{HudVelocityInterval}$ (segundos). Columna 2.
+- **Volumen V2 (`vol2Sum`)**: $\sum \text{Size}$ para ticks con $t \ge \text{utcNow} - \text{HudVelocityInterval2}$ (segundos). Columna 3.
+- *(Nota: En SPEC-023 se eliminó la métrica `VOL / 5m` para obtener una cuadrícula simétrica 3x2).*
 - **Formateo numérico de cinta (`FormatVolumeNumber`)**: Si $|x| \ge 1000$, formatea como `(x / 1000.0).ToString("0.0") + "k"`; en caso contrario, `x.ToString("0")`.
 
 ### 3.2 Resolución de Precio Subyacente, ATM con Histéresis y Cadena 0DTE (`OnOptionsPollTimerElapsed`)
@@ -131,10 +129,10 @@ Cada `500ms`:
    - Solo se reconstruye y suscribe la cadena (`_subscribedStrikePairs`) si `!_isChainSubscribed` (primera vez) o si `candidateAtm != _currentAtmStrike` y $|S - \text{\_currentAtmStrike}| > 0.65 \times \text{StrikeInterval}$.
 4. **Suscripción de Cadena (`ATM ± 15`)**:
    - Expiración: `expDate = OptionSymbolBuilder.Get0DteExpiration(OptionSymbolBuilder.GetEasternTime())` (avanza al día siguiente si `Hour >= 18` EST y salta sábados/domingos).
-   - Para $i \in [-15, +15]$ (31 strikes), se construyen los símbolos Call y Put con `OptionSymbolBuilder.BuildSymbol` y se suscriben 6 tópicos por contrato: `"VOLUME"`, `"BID"`, `"ASK"`, `"LAST"`, `"GAMMA"`, `"DELTA"` ($31 \times 2 \times 6 = 372$ tópicos RTD).
+   - Para $i \in [-15, +15]$ (31 strikes), se construyen los símbolos Call y Put con `OptionSymbolBuilder.BuildSymbol` y se suscriben 5 tópicos por contrato: `"VOLUME"`, `"BID"`, `"ASK"`, `"LAST"`, `"DELTA"` ($31 \times 2 \times 5 = 310$ tópicos RTD). *(Nota: `"GAMMA"` se eliminó en SPEC-023 al suprimirse la métrica GEX).*
 
 ### 3.3 Fórmulas Instantáneas de Opciones por Strike (`OnOptionsPollTimerElapsed`)
-Para cada par `(callSym, putSym)` en `_subscribedStrikePairs`, sean $B, A, V, \Gamma, \Delta$ las cotizaciones RTD del contrato (Call o Put), $S$ el precio del subyacente y $M_{\text{mult}}$ el `ContractMultiplier`:
+Para cada par `(callSym, putSym)` en `_subscribedStrikePairs`, sean $B, A, V, \Delta$ las cotizaciones RTD del contrato (Call o Put), $S$ el precio del subyacente y $M_{\text{mult}}$ el `ContractMultiplier`:
 
 1. **Precio Medio ($P_{\text{mid}}$)**:
    $$P_{\text{mid}} = \frac{B + A}{2}$$
@@ -145,14 +143,11 @@ Para cada par `(callSym, putSym)` en `_subscribedStrikePairs`, sean $B, A, V, \G
      $$V_{\text{adj}} = \begin{cases} V \cdot \left(\dfrac{P_{\text{mid}}}{H}\right) & \text{si } H \neq 0 \\ V & \text{si } H = 0 \end{cases}$$
    - Aporte al acumulado (con filtro anti-outlier $V_{\text{adj}} < 20{,}000{,}000$ y $P_{\text{mid}} > 0$):
      $$\text{KINETIC} \mathrel{+}= \begin{cases} V_{\text{adj}} \cdot M_{\text{mult}} \cdot P_{\text{mid}} & \text{si } V_{\text{adj}} < 20{,}000{,}000 \text{ y } P_{\text{mid}} > 0 \\ 0 & \text{en otro caso} \end{cases}$$
-3. **GEX (`GexCall` / `GexPut`)**:
-   - Fallback de Gamma: $\Gamma_{\text{eff}} = (\Gamma == 0) ? 0.001 : \Gamma$.
-   $$\text{GEX} \mathrel{+}= V \cdot |\Gamma_{\text{eff}}| \cdot S^2 \cdot 0.01 \cdot M_{\text{mult}}$$
-4. **DEX (`DexCall` / `DexPut`)**:
+3. **DEX (`DexCall` / `DexPut`)**:
    $$\text{DEX} \mathrel{+}= V \cdot |\Delta| \cdot S \cdot 0.01 \cdot M_{\text{mult}}$$
-5. **VANNA (`VannaCall` / `VannaPut`)**:
+4. **VANNA (`VannaCall` / `VannaPut`)**:
    $$\text{VANNA} \mathrel{+}= (V \cdot |\Delta| \cdot 0.01) \cdot S \cdot 0.01 \cdot M_{\text{mult}}$$
-6. **Suavizado Exponencial de Flujo de Ventana (EMA `0.1` / `0.9` — SPEC-010)**:
+5. **Suavizado Exponencial de Flujo de Ventana (EMA `0.1` / `0.9` — SPEC-010)**:
    - Para mantener la misma escala temporal con el flujo de la ventana mostrado en el HUD (`totalFlow`), la entrada de la EMA es el diferencial incremental en la ventana deslizante:
      $$\text{TotalFlow}_k = \max(0, (\text{Call}_t + \text{Put}_t) - (S_{\text{ref}}.\text{Call} + S_{\text{ref}}.\text{Put}))$$
    - Si existe muestra previa $t-1$ en `_optionsSnapshotsQueue`:
@@ -161,7 +156,7 @@ Para cada par `(callSym, putSym)` en `_subscribedStrikePairs`, sean $B, A, V, \G
 
 ### 3.4 Diferencial en Ventana Deslizante y Clasificación Visual (`RenderHud` y `FormatOptionMetricCell`)
 En cada ciclo de pintado (`RenderHud`):
-1. Para cada métrica $k \in \{\text{KINETIC}, \text{GEX}, \text{DEX}, \text{VANNA}\}$ con intervalo configurable $I_k$ segundos, se busca en `_optionsSnapshotsQueue` la muestra histórica $S_{\text{ref}}$ cuyo timestamp minimiza $|S.\text{TimestampUtc} - (\text{utcNow} - I_k)|$.
+1. Para cada métrica $k \in \{\text{KINETIC}, \text{DEX}, \text{VANNA}\}$ con intervalo configurable $I_k$ segundos, se busca en `_optionsSnapshotsQueue` la muestra histórica $S_{\text{ref}}$ cuyo timestamp minimiza $|S.\text{TimestampUtc} - (\text{utcNow} - I_k)|$.
 2. El flujo incremental de Calls y Puts en la ventana es:
    $$\Delta \text{Call}_k = \max(0, \text{Última}.\text{Call}_k - S_{\text{ref}}.\text{Call}_k), \quad \Delta \text{Put}_k = \max(0, \text{Última}.\text{Put}_k - S_{\text{ref}}.\text{Put}_k)$$
 3. Evaluación en `FormatOptionMetricCell(callFlow, putFlow, hasData, emaBaseline)`:
@@ -188,12 +183,12 @@ El sistema de alertas opera de forma desacoplada y continua (evaluándose tanto 
 - **Trazabilidad en Logs**: Cada alerta disparada escribe un mensaje informativo en el registro de Quantower (`Core.Instance.Loggers.Log`).
 - **Alerta Velocidad V1**: `EnableHudVelocityAlert1 && vol1Sum >= HudVelocityAlertThreshold1` (con rearme al caer el volumen bajo el 85% del umbral o expirar `AlertCooldownSeconds`).
 - **Alerta Velocidad V2**: `EnableHudVelocityAlert2 && vol2Sum >= HudVelocityAlertThreshold2` (con rearme al caer el volumen bajo el 85% del umbral o expirar `AlertCooldownSeconds`).
-- **Estado y Alerta de Confluencia con Histéresis**:
+- **Estado y Alerta de Confluencia con Histéresis (3 Métricas — SPEC-023)**:
   - Sea $T_{entry} = \text{ConfluenceThreshold} / 100.0$ (por defecto `0.80`).
   - Sea $T_{exit} = \min(\text{ConfluenceRetentionThreshold}, \text{ConfluenceThreshold} - 5) / 100.0$ (por defecto `0.70`).
   - Requiere datos reales de opciones (`hasOptionsData == true`).
-  - **Confluencia Alcista (`isBullishOptionsConfluence`)**: Se activa si las 4 métricas (`KINETIC`, `GEX`, `DEX`, `VANNA`) superan simultáneamente $\text{callRatio} \ge T_{entry}$, y se retiene activa mientras ninguna caiga por debajo de $T_{exit}$.
-  - **Confluencia Bajista (`isBearishOptionsConfluence`)**: Se activa si las 4 métricas caen simultáneamente a $\text{callRatio} \le 1 - T_{entry}$, y se retiene activa mientras ninguna supere $1 - T_{exit}$.
+  - **Confluencia Alcista (`isBullishOptionsConfluence`)**: Se activa si las 3 métricas restantes (`KINETIC`, `DEX`, `VANNA`) superan simultáneamente $\text{callRatio} \ge T_{entry}$, y se retiene activa mientras ninguna caiga por debajo de $T_{exit}$.
+  - **Confluencia Bajista (`isBearishOptionsConfluence`)**: Se activa si las 3 métricas caen simultáneamente a $\text{callRatio} \le 1 - T_{entry}$, y se retiene activa mientras ninguna supere $1 - T_{exit}$.
   - **Disparo de Alerta**: Si `EnableConfluenceAlert` está activo, `(isBullishOptionsConfluence && deltaSum >= ConfluenceMinDelta)` o `(isBearishOptionsConfluence && deltaSum <= -ConfluenceMinDelta)`, y además `(!ConfluenceRequiresVolume || vol1Sum >= HudVelocityAlertThreshold1)`.
   - **Invalidación Inmediata por Cinta**: Si `deltaSum <= 0.0` durante confluencia alcista o `deltaSum >= 0.0` durante bajista, el fondo dinámico se apaga de inmediato.
 - **Destello Visual en HUD**: Si `EnableHudAlertFlash == true`, las celdas V1/V2 resaltan con `"VOL 🔔 /"` en tono dorado durante `2.0s`, y el pie del HUD muestra centrado `"⚡ CONFLUENCIA ALCISTA ⚡"` o `"⚡ CONFLUENCIA BAJISTA ⚡"` durante `2.5s` sin ocultar el estado de conexión de TOS en la esquina derecha.
@@ -261,18 +256,18 @@ Para evitar la pérdida de telemetría y el cierre involuntario del HUD flotante
    - Relleno sólido con opacidad `alpha = (int)(255 * (HudOpacity / 100f))` + `LinearGradientBrush` vertical suave (`30 * (HudOpacity / 100f)`) del color direccional del Delta (`AskColor`, `BidColor` o `Color.Gray`).
 2. **Borde y Separadores**:
    - Borde en ambos modos (gráfico y ventana flotante): en reposo es de `1.5px` con `BorderColor` por defecto `#ADADAD` (`Color.FromArgb(173, 173, 173)` con `alpha = 150 * (HudOpacity / 100f)`), y durante clic/arrastre (`_isDraggingHud`) sube a `2px` iluminándose en color plomo (`Color.FromArgb(220, 160, 165, 175)`). En modo flotante el contorno se traza con margen interno de `1px` para evitar recorte por `Form.Region`.
-   - 3 divisores verticales (`colWidth = hudWidth / 4f`) terminando en `hudY + baseHudHeight - 5f * scale`, 1 divisor horizontal central si `ShowOptionsRow == true`, y 1 divisor horizontal superior del footer en `hudY + baseHudHeight`.
+   - 2 divisores verticales (`colWidth = hudWidth / 3f`) terminando en `hudY + baseHudHeight - 5f * scale`, 1 divisor horizontal central si `ShowOptionsRow == true`, y 1 divisor horizontal superior del footer en `hudY + baseHudHeight`.
 3. **Tipografía Adaptativa (`DrawAutoFitText`)**:
    - Fuentes `"Segoe UI"` escaladas proporcionalmente. Si el texto del valor supera el ancho de la celda (`maxValueWidth`), `DrawAutoFitText` reduce iterativamente el tamaño de fuente en pasos de `1f * scale` (hasta un mínimo de `8f * scale`), liberando cada `Font` intermedia con `font.Dispose()`.
-4. **Celdas de Datos (4 Columnas x 2 Filas)**:
-   - Fila 1 (Cinta): `DELTA / {int}s`, `VOL / {int}s`, `VOL / {int2}s`, `VOL / {m}m`.
-   - Fila 2 (Opciones 0DTE): `KINETIC / {int}s`, `GEX / {int}s`, `DEX / {int}s`, `VANNA / {int}s`.
+4. **Celdas de Datos (3 Columnas x 2 Filas — SPEC-023)**:
+   - Fila 1 (Cinta): `DELTA / {int}s`, `VOL / {int}s`, `VOL / {int2}s`.
+   - Fila 2 (Opciones 0DTE): `KINETIC / {int}s`, `DEX / {int}s`, `VANNA / {int}s`.
 5. **Barra de Estado Inferior (Footer Status Bar - SPEC-008)**:
    - **Izquierda**: Configuración activa: `{ChartSymbol} → {GexUnderlying} · ATM {Strike}` (o `{ChartSymbol} · Tape Only` si `ShowOptionsRow == false`).
    - **Derecha**: Salud TOS RTD: `● TOS ({TopicCount} top) · {sec:0.0}s` (Verde esmeralda), `▲ TOS ({TopicCount} top) · {sec:0}s` (Ámbar si > 45s), `● Syncing strikes...` (Naranja si suscribiendo), u `○ Reconnecting (2s)...` (Rojo si caído).
    - **Base**: Barrita inferior direccional de Delta (`2f * scale`).
-   - **Fila 1 (Cinta)**: `DELTA / {HudDeltaInterval}s`, `VOL / {HudVelocityInterval}s`, `VOL / {HudVelocityInterval2}s`, `VOL / {HudAvgVolMinutes}m`.
-   - **Fila 2 (Opciones, si `ShowOptionsRow`)**: `KINETIC / {KineticIntervalSeconds}s`, `GEX / {GexIntervalSeconds}s`, `DEX / {DexIntervalSeconds}s`, `VANNA / {VannaIntervalSeconds}s`.
+   - **Fila 1 (Cinta)**: `DELTA / {HudDeltaInterval}s`, `VOL / {HudVelocityInterval}s`, `VOL / {HudVelocityInterval2}s`.
+   - **Fila 2 (Opciones, si `ShowOptionsRow`)**: `KINETIC / {KineticIntervalSeconds}s`, `DEX / {DexIntervalSeconds}s`, `VANNA / {VannaIntervalSeconds}s`.
 5. **Barra Inferior de Polaridad**:
    - Píldora inferior de `4 * scale` px de alto coloreada según el signo del Delta.
 
@@ -293,18 +288,16 @@ Definidos en [`VelocityHubIndicator.cs`](../VelocityHubIndicator.cs) y organizad
 
 | Bloque (`SeparatorGroup`) | Texto en UI | Propiedad C# | `SortIndex` | Tipo | Valor por Defecto | Notas |
 | :--- | :--- | :--- | :---: | :--- | :--- | :--- |
-| `1. General y Modo del HUD` | `Mostrar Fila Opciones (GEX/KINETIC)` | `ShowOptionsRow` | `11` | `bool` | `true` | Activa cliente RTD y 2da fila |
+| `1. General y Modo del HUD` | `Mostrar Fila Opciones (0DTE Flow)` | `ShowOptionsRow` | `11` | `bool` | `true` | Activa cliente RTD y 2da fila |
 | `1. General y Modo del HUD` | `Modo Flotante (Fuera del Gráfico)` | `FloatingHud` | `12` | `bool` | `false` | Lanza/detiene `FloatingHudForm` |
 | `1. General y Modo del HUD` | `Flotante Siempre Visible (TopMost)` | `FloatingHudTopMost` | `13` | `bool` | `true` | Actualiza `TopMost` en vivo |
 | `2. Flujo de Cinta (Fila 1)` | `Intervalo Delta (s)` | `HudDeltaInterval` | `20` | `int` | `5` | Ventana Delta cinta (s) |
-| `2. Flujo de Cinta (Fila 1)` | `Intervalo Velocity 1 (s)` | `HudVelocityInterval` | `21` | `int` | `5` | Ventana Volumen 1 (s) |
+| `2. Flujo de Cinta (Fila 1)` | `Intervalo Velocity 1 (s)` | `HudVelocityInterval` | `21` | `int` | `15` | Ventana Volumen 1 (s) |
 | `2. Flujo de Cinta (Fila 1)` | `Intervalo Velocity 2 (s)` | `HudVelocityInterval2` | `22` | `int` | `60` | Ventana Volumen 2 (s) |
-| `2. Flujo de Cinta (Fila 1)` | `Minutos Promedio Vol (m)` | `HudAvgVolMinutes` | `23` | `int` | `5` | Ventana Volumen (minutos) |
-| `3. Opciones 0DTE (Fila 2)` | `Símbolo Subyacente` | `GexUnderlying` | `50` | `string` | `"NDX"` | Preset de `InstrumentPreset` |
-| `3. Opciones 0DTE (Fila 2)` | `Intervalo KINETIC (s)` | `KineticIntervalSeconds` | `51` | `int` | `60` | Ventana KINETIC (s) |
-| `3. Opciones 0DTE (Fila 2)` | `Intervalo GEX (s)` | `GexIntervalSeconds` | `52` | `int` | `60` | Ventana GEX (s) |
-| `3. Opciones 0DTE (Fila 2)` | `Intervalo DEX (s)` | `DexIntervalSeconds` | `53` | `int` | `60` | Ventana DEX (s) |
-| `3. Opciones 0DTE (Fila 2)` | `Intervalo VANNA (s)` | `VannaIntervalSeconds` | `54` | `int` | `60` | Ventana VANNA (s) |
+| `3. Opciones 0DTE (Fila 2)` | `Símbolo Subyacente` | `GexUnderlying` | `50` | `string` | `"SPX"` | Preset de `InstrumentPreset` |
+| `3. Opciones 0DTE (Fila 2)` | `Intervalo KINETIC (s)` | `KineticIntervalSeconds` | `51` | `int` | `15` | Ventana KINETIC (s) |
+| `3. Opciones 0DTE (Fila 2)` | `Intervalo DEX (s)` | `DexIntervalSeconds` | `53` | `int` | `15` | Ventana DEX (s) |
+| `3. Opciones 0DTE (Fila 2)` | `Intervalo VANNA (s)` | `VannaIntervalSeconds` | `54` | `int` | `15` | Ventana VANNA (s) |
 | `4. Alertas y Sonido` | `V1: Habilitar Alerta` | `EnableHudVelocityAlert1` | `70` | `bool` | `false` | Alerta sonora V1 |
 | `4. Alertas y Sonido` | `V1: Umbral de Volumen` | `HudVelocityAlertThreshold1` | `71` | `int` | `5000` | Umbral Vol 1 |
 | `4. Alertas y Sonido` | `V1: Archivo de Sonido (.wav)` | `HudVelocityAlertCustomSound1` | `72` | `SettingItemFile` | `""` | Selector único `.wav` |
@@ -319,8 +312,8 @@ Definidos en [`VelocityHubIndicator.cs`](../VelocityHubIndicator.cs) y organizad
 | `4. Alertas y Sonido` | `Confluencia: Archivo de Sonido (.wav)` | `ConfluenceAlertCustomSound` | `95` | `SettingItemFile` | `""` | Selector único `.wav` |
 | `4. Alertas y Sonido` | `Alertas: Cooldown (s)` | `AlertCooldownSeconds` | `96` | `int` | `5` | Enfriamiento entre alertas (s) |
 | `4. Alertas y Sonido` | `Alertas: Destello Visual en HUD` | `EnableHudAlertFlash` | `97` | `bool` | `true` | Resalte dorado y 🔔 temporal |
-| `4. Tamaño y Posición del HUD` | `Escala` | `HudScale` | `110` | `double` | `0.60` | Rango `0.50` a `1.00` (paso `0.05`) |
-| `4. Tamaño y Posición del HUD` | `Ancho (Px)` | `HudWidth` | `111` | `int` | `640` | Ancho base en píxeles |
+| `4. Tamaño y Posición del HUD` | `Escala` | `HudScale` | `110` | `double` | `0.70` | Rango `0.50` a `1.00` (paso `0.05`) |
+| `4. Tamaño y Posición del HUD` | `Ancho (Px)` | `HudWidth` | `111` | `int` | `480` | Ancho base en píxeles |
 | `4. Tamaño y Posición del HUD` | `Alto (Px)` | `HudHeight` | `112` | `int` | `150` | Alto base con 2 filas |
 | `4. Tamaño y Posición del HUD` | `Opacidad (0-100)` | `HudOpacity` | `113` | `int` | `85` | Rango `0.0` a `100.0` (paso `5.0`) |
 | `4. Tamaño y Posición del HUD` | `Margen X (Derecha)` | `HudMarginX` | `114` | `int` | `450` | Margen derecho en modo auto |
@@ -332,8 +325,7 @@ Definidos en [`VelocityHubIndicator.cs`](../VelocityHubIndicator.cs) y organizad
 | `6. Colores y Tema Visual` | `Color Positivo (Ask)` | `AskColor` | `134` | `Color` | `ARGB(190, 0, 150, 255)` | Azul alcista |
 | `6. Colores y Tema Visual` | `Color Negativo (Bid)` | `BidColor` | `135` | `Color` | `ARGB(190, 255, 50, 50)` | Rojo bajista |
 | `6. Colores y Tema Visual` | `Color Texto Vol 1` | `Vol1Color` | `136` | `Color` | `Color.White` | Texto V1 |
-| `6. Colores y Tema Visual` | `Color Texto Vol 2` | `Vol2Color` | `137` | `Color` | `Color.White` | Texto V2 |
-| `6. Colores y Tema Visual` | `Color Texto Avg Vol` | `AvgVolColor` | `138` | `Color` | `RGB(255, 200, 50)` | Texto Vol minutos |
+| `6. Colores y Tema Visual` | `Color Texto Vol 2` | `Vol2Color` | `137` | `Color` | `RGB(255, 200, 50)` | Texto V2 (Amarillo) |
 | `6. Colores y Tema Visual` | `Color Etiquetas (Ej: DELTA)` | `LabelColor` | `139` | `Color` | `Color.DarkGray` | Etiquetas de celda |
 | `6. Colores y Tema Visual` | `Color Tiempos (Ej: 60s)` | `TimeColor` | `140` | `Color` | `Color.WhiteSmoke` | Sufijos de tiempo |
 | *(Oculto / Persistencia)* | `CustomHudX`, `CustomHudY`, `FloatingHudX`, `FloatingHudY` | — | — | `int` | `-1` | Serializados con `VisibilityMode.Hidden` |
@@ -347,9 +339,9 @@ Definidas en [`VelocityHubIndicator.csproj`](../VelocityHubIndicator.csproj):
    - `<TargetFramework>net8.0-windows7.0</TargetFramework>`, `<UseWindowsForms>true</UseWindowsForms>`, `<DisableImplicitFrameworkReferences>true</DisableImplicitFrameworkReferences>`, `<AllowUnsafeBlocks>true</AllowUnsafeBlocks>`.
    - Referencias explícitas con `<Private>false</Private>` hacia `C:\Program Files\dotnet\shared\Microsoft.NETCore.App\10.0.13\*.dll`, `C:\Program Files\dotnet\shared\Microsoft.WindowsDesktop.App\10.0.13\*.dll` y `C:\AMP Quantower\TradingPlatform\v1.146.7\bin\TradingPlatform.BusinessLayer.dll`.
 2. **Artefacto de Salida**:
-   - `<AssemblyName>VelocityHub-vX</AssemblyName>` $\to$ genera `bin\<Configuration>\net8.0-windows7.0\VelocityHub-vX.dll`.
+   - `<AssemblyName>VelocityHubSG</AssemblyName>` $\to$ genera `bin\<Configuration>\net8.0-windows7.0\VelocityHubSG.dll`.
 3. **Target Post-Build (`CopyToQuantower`)**:
-   - Copia **exclusivamente** `$(TargetPath)` (`VelocityHub-vX.dll`) hacia `C:\AMP Quantower\Settings\Scripts\Indicators` sin arrastrar archivos `.pdb`, `.deps.json` ni DLLs del framework.
+   - Copia **exclusivamente** `$(TargetPath)` (`VelocityHubSG.dll`) hacia `C:\AMP Quantower\Settings\Scripts\Indicators` sin arrastrar archivos `.pdb`, `.deps.json` ni DLLs del framework.
 
 ---
 

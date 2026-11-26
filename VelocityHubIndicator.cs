@@ -24,10 +24,6 @@ namespace VelocityHub
 
 			public double KineticPut;
 
-			public double GexCall;
-
-			public double GexPut;
-
 			public double DexCall;
 
 			public double DexPut;
@@ -37,8 +33,6 @@ namespace VelocityHub
 			public double VannaPut;
 
 			public double KineticEma;
-
-			public double GexEma;
 
 			public double DexEma;
 
@@ -103,7 +97,7 @@ namespace VelocityHub
 		// =========================================================================
 		// 1. General y Modo del HUD (SortIndex 10..19)
 		// =========================================================================
-		[InputParameter("Mostrar Fila Opciones (GEX/KINETIC)", 11, -2147483648.0, 2147483647.0, 0.01, 2, null)]
+		[InputParameter("Mostrar Fila Opciones (0DTE Flow)", 11, -2147483648.0, 2147483647.0, 0.01, 2, null)]
 		public bool ShowOptionsRow { get; set; } = true;
 
 		[InputParameter("Modo Flotante (Fuera del Gráfico)", 12)]
@@ -138,31 +132,25 @@ namespace VelocityHub
 		public int HudDeltaInterval { get; set; } = 5;
 
 		[InputParameter("Intervalo Velocity 1 (s)", 21, -2147483648.0, 2147483647.0, 0.01, 2, null)]
-		public int HudVelocityInterval { get; set; } = 5;
+		public int HudVelocityInterval { get; set; } = 15;
 
 		[InputParameter("Intervalo Velocity 2 (s)", 22, -2147483648.0, 2147483647.0, 0.01, 2, null)]
 		public int HudVelocityInterval2 { get; set; } = 60;
-
-		[InputParameter("Minutos Promedio Vol (m)", 23, -2147483648.0, 2147483647.0, 0.01, 2, null)]
-		public int HudAvgVolMinutes { get; set; } = 5;
 
 		// =========================================================================
 		// 3. Opciones 0DTE - Fila 2 (SortIndex 50..69)
 		// =========================================================================
 		[InputParameter("Símbolo Subyacente", 50, -2147483648.0, 2147483647.0, 0.01, 2, null)]
-		public string GexUnderlying { get; set; } = "NDX";
+		public string GexUnderlying { get; set; } = "SPX";
 
 		[InputParameter("Intervalo KINETIC (s)", 51, -2147483648.0, 2147483647.0, 0.01, 2, null)]
-		public int KineticIntervalSeconds { get; set; } = 60;
-
-		[InputParameter("Intervalo GEX (s)", 52, -2147483648.0, 2147483647.0, 0.01, 2, null)]
-		public int GexIntervalSeconds { get; set; } = 60;
+		public int KineticIntervalSeconds { get; set; } = 15;
 
 		[InputParameter("Intervalo DEX (s)", 53, -2147483648.0, 2147483647.0, 0.01, 2, null)]
-		public int DexIntervalSeconds { get; set; } = 60;
+		public int DexIntervalSeconds { get; set; } = 15;
 
 		[InputParameter("Intervalo VANNA (s)", 54, -2147483648.0, 2147483647.0, 0.01, 2, null)]
-		public int VannaIntervalSeconds { get; set; } = 60;
+		public int VannaIntervalSeconds { get; set; } = 15;
 
 		// =========================================================================
 		// 4. Alertas y Sonido (SortIndex 70..109)
@@ -210,10 +198,10 @@ namespace VelocityHub
 		// 5. Tamaño y Posición del HUD (SortIndex 110..129)
 		// =========================================================================
 		[InputParameter("Escala", 110, 0.5, 1.0, 0.05, 2, null)]
-		public double HudScale { get; set; } = 0.60;
+		public double HudScale { get; set; } = 0.70;
 
 		[InputParameter("Ancho (Px)", 111, -2147483648.0, 2147483647.0, 0.01, 2, null)]
-		public int HudWidth { get; set; } = 640;
+		public int HudWidth { get; set; } = 480;
 
 		[InputParameter("Alto (Px)", 112, -2147483648.0, 2147483647.0, 0.01, 2, null)]
 		public int HudHeight { get; set; } = 150;
@@ -260,10 +248,7 @@ namespace VelocityHub
 		public Color Vol1Color { get; set; } = Color.White;
 
 		[InputParameter("Color Texto Vol 2", 137, -2147483648.0, 2147483647.0, 0.01, 2, null)]
-		public Color Vol2Color { get; set; } = Color.White;
-
-		[InputParameter("Color Texto Avg Vol", 138, -2147483648.0, 2147483647.0, 0.01, 2, null)]
-		public Color AvgVolColor { get; set; } = Color.FromArgb(255, 200, 50);
+		public Color Vol2Color { get; set; } = Color.FromArgb(255, 200, 50);
 
 		[InputParameter("Color Etiquetas (Ej: DELTA)", 139, -2147483648.0, 2147483647.0, 0.01, 2, null)]
 		public Color LabelColor { get; set; } = Color.DarkGray;
@@ -271,7 +256,7 @@ namespace VelocityHub
 		[InputParameter("Color Tiempos (Ej: 60s)", 140, -2147483648.0, 2147483647.0, 0.01, 2, null)]
 		public Color TimeColor { get; set; } = Color.WhiteSmoke;
 
-		public override string ShortName => "Velocity HUB";
+		public override string ShortName => "VelocityHubSG";
 
 		public override IList<SettingItem> Settings
 		{
@@ -286,7 +271,7 @@ namespace VelocityHub
 				var groupColors = new SettingItemSeparatorGroup("5. Colores y Tema Visual", -1010);
 
 				// Identificar el SeparatorGroup por defecto que Quantower asigna a los [InputParameter] (SortIndex = -1000)
-				SettingItem firstOwnInput = settings.FirstOrDefault((SettingItem item) => item.Name == "Mostrar Fila Opciones (GEX/KINETIC)");
+				SettingItem firstOwnInput = settings.FirstOrDefault((SettingItem item) => item.Name == "Mostrar Fila Opciones (0DTE Flow)");
 				SettingItemSeparatorGroup defaultInputGroup = firstOwnInput?.SeparatorGroup;
 
 				foreach (SettingItem item in settings)
@@ -380,7 +365,7 @@ namespace VelocityHub
 
 		public VelocityHubIndicator()
 		{
-			Name = "Velocity HUB";
+			Name = "VelocityHubSG";
 			Description = "Monitor de velocidad de cinta en tiempo real con alertas";
 			// SPEC-019: garantizar OnUpdate(NewTick) para el respaldo de cinta.
 			UpdateType = IndicatorUpdateType.OnTick;
@@ -1093,7 +1078,7 @@ namespace VelocityHub
 					string callSymbol = OptionSymbolBuilder.BuildSymbol(_instrumentPreset, expDate, strike, OptionType.Call);
 					string putSymbol = OptionSymbolBuilder.BuildSymbol(_instrumentPreset, expDate, strike, OptionType.Put);
 					_subscribedStrikePairs.Add((callSymbol, putSymbol));
-					string[] quoteTypes = new string[6] { "VOLUME", "BID", "ASK", "LAST", "GAMMA", "DELTA" };
+					string[] quoteTypes = new string[5] { "VOLUME", "BID", "ASK", "LAST", "DELTA" };
 					foreach (string quoteType in quoteTypes)
 					{
 						_rtdClient.Subscribe(quoteType, callSymbol);
@@ -1110,8 +1095,6 @@ namespace VelocityHub
 			}
 			double kineticCallSum = 0.0;
 			double kineticPutSum = 0.0;
-			double gexCallSum = 0.0;
-			double gexPutSum = 0.0;
 			double dexCallSum = 0.0;
 			double dexPutSum = 0.0;
 			double vannaCallSum = 0.0;
@@ -1121,12 +1104,10 @@ namespace VelocityHub
 				_rtdClient.Values.TryGetValue(callSym + ":BID", out var callBid);
 				_rtdClient.Values.TryGetValue(callSym + ":ASK", out var callAsk);
 				_rtdClient.Values.TryGetValue(callSym + ":VOLUME", out var callVolume);
-				_rtdClient.Values.TryGetValue(callSym + ":GAMMA", out var callGamma);
 				_rtdClient.Values.TryGetValue(callSym + ":DELTA", out var callDelta);
 				_rtdClient.Values.TryGetValue(putSym + ":BID", out var putBid);
 				_rtdClient.Values.TryGetValue(putSym + ":ASK", out var putAsk);
 				_rtdClient.Values.TryGetValue(putSym + ":VOLUME", out var putVolume);
-				_rtdClient.Values.TryGetValue(putSym + ":GAMMA", out var putGamma);
 				_rtdClient.Values.TryGetValue(putSym + ":DELTA", out var putDelta);
 				double callMid = (callBid + callAsk) / 2.0;
 				double putMid = (putBid + putAsk) / 2.0;
@@ -1137,10 +1118,6 @@ namespace VelocityHub
 				double putHarmonic = ((putBid + putAsk != 0.0) ? (putBid * putAsk / (putBid + putAsk)) : putMid);
 				double putWeightedVol = ((putHarmonic != 0.0) ? (putVolume * (putMid / putHarmonic)) : putVolume);
 				kineticPutSum += ((putWeightedVol < 20000000.0 && putMid > 0.0) ? (putWeightedVol * contractMultiplier * putMid) : 0.0);
-				double effectiveCallGamma = ((callGamma == 0.0) ? 0.001 : callGamma);
-				double effectivePutGamma = ((putGamma == 0.0) ? 0.001 : putGamma);
-				gexCallSum += callVolume * Math.Abs(effectiveCallGamma) * spotPrice * spotPrice * 0.01 * contractMultiplier;
-				gexPutSum += putVolume * Math.Abs(effectivePutGamma) * spotPrice * spotPrice * 0.01 * contractMultiplier;
 				dexCallSum += callVolume * Math.Abs(callDelta) * spotPrice * 0.01 * contractMultiplier;
 				dexPutSum += putVolume * Math.Abs(putDelta) * spotPrice * 0.01 * contractMultiplier;
 				double callVannaBase = callVolume * Math.Abs(callDelta) * 0.01;
@@ -1176,14 +1153,11 @@ namespace VelocityHub
 						TimestampUtc = DateTime.UtcNow,
 						KineticCall = kineticCallSum,
 						KineticPut = kineticPutSum,
-						GexCall = gexCallSum,
-						GexPut = gexPutSum,
 						DexCall = dexCallSum,
 						DexPut = dexPutSum,
 						VannaCall = vannaCallSum,
 						VannaPut = vannaPutSum,
 						KineticEma = 0.0,
-						GexEma = 0.0,
 						DexEma = 0.0,
 						VannaEma = 0.0
 					};
@@ -1197,22 +1171,18 @@ namespace VelocityHub
 			{
 				DateTime utcNow = DateTime.UtcNow;
 				DateTime kineticCutoff = utcNow.AddSeconds(-KineticIntervalSeconds);
-				DateTime gexCutoff = utcNow.AddSeconds(-GexIntervalSeconds);
 				DateTime dexCutoff = utcNow.AddSeconds(-DexIntervalSeconds);
 				DateTime vannaCutoff = utcNow.AddSeconds(-VannaIntervalSeconds);
 
 				OptionsMetricSnapshot kineticRef = ((_optionsSnapshotsQueue.Count > 0) ? _optionsSnapshotsQueue.OrderBy(s => Math.Abs((s.TimestampUtc - kineticCutoff).TotalMilliseconds)).First() : null);
-				OptionsMetricSnapshot gexRef = ((_optionsSnapshotsQueue.Count > 0) ? _optionsSnapshotsQueue.OrderBy(s => Math.Abs((s.TimestampUtc - gexCutoff).TotalMilliseconds)).First() : null);
 				OptionsMetricSnapshot dexRef = ((_optionsSnapshotsQueue.Count > 0) ? _optionsSnapshotsQueue.OrderBy(s => Math.Abs((s.TimestampUtc - dexCutoff).TotalMilliseconds)).First() : null);
 				OptionsMetricSnapshot vannaRef = ((_optionsSnapshotsQueue.Count > 0) ? _optionsSnapshotsQueue.OrderBy(s => Math.Abs((s.TimestampUtc - vannaCutoff).TotalMilliseconds)).First() : null);
 
 				double currentKinetic = kineticCallSum + kineticPutSum;
-				double currentGex = gexCallSum + gexPutSum;
 				double currentDex = dexCallSum + dexPutSum;
 				double currentVanna = vannaCallSum + vannaPutSum;
 
 				double kineticTotal = (kineticRef != null) ? Math.Max(0.0, currentKinetic - (kineticRef.KineticCall + kineticRef.KineticPut)) : 0.0;
-				double gexTotal = (gexRef != null) ? Math.Max(0.0, currentGex - (gexRef.GexCall + gexRef.GexPut)) : 0.0;
 				double dexTotal = (dexRef != null) ? Math.Max(0.0, currentDex - (dexRef.DexCall + dexRef.DexPut)) : 0.0;
 				double vannaTotal = (vannaRef != null) ? Math.Max(0.0, currentVanna - (vannaRef.VannaCall + vannaRef.VannaPut)) : 0.0;
 
@@ -1221,8 +1191,6 @@ namespace VelocityHub
 					TimestampUtc = utcNow,
 					KineticCall = kineticCallSum,
 					KineticPut = kineticPutSum,
-					GexCall = gexCallSum,
-					GexPut = gexPutSum,
 					DexCall = dexCallSum,
 					DexPut = dexPutSum,
 					VannaCall = vannaCallSum,
@@ -1232,14 +1200,12 @@ namespace VelocityHub
 				if (previousSnapshot != null)
 				{
 					currentSnapshot.KineticEma = 0.1 * kineticTotal + 0.9 * previousSnapshot.KineticEma;
-					currentSnapshot.GexEma = 0.1 * gexTotal + 0.9 * previousSnapshot.GexEma;
 					currentSnapshot.DexEma = 0.1 * dexTotal + 0.9 * previousSnapshot.DexEma;
 					currentSnapshot.VannaEma = 0.1 * vannaTotal + 0.9 * previousSnapshot.VannaEma;
 				}
 				else
 				{
 					currentSnapshot.KineticEma = kineticTotal;
-					currentSnapshot.GexEma = gexTotal;
 					currentSnapshot.DexEma = dexTotal;
 					currentSnapshot.VannaEma = vannaTotal;
 				}
@@ -1368,7 +1334,7 @@ namespace VelocityHub
 			});
 		}
 
-		private (bool isBullish, bool isBearish) EvaluateOptionsConfluenceWithHysteresis(float kineticRatio, float gexRatio, float dexRatio, float vannaRatio, bool hasOptionsData)
+		private (bool isBullish, bool isBearish) EvaluateOptionsConfluenceWithHysteresis(float kineticRatio, float dexRatio, float vannaRatio, bool hasOptionsData)
 		{
 			if (!hasOptionsData)
 			{
@@ -1382,8 +1348,8 @@ namespace VelocityHub
 			float entryBearish = 1f - entryBullish;
 			float exitBearish = 1f - exitBullish;
 
-			bool meetsBullishEntry = kineticRatio >= entryBullish && gexRatio >= entryBullish && dexRatio >= entryBullish && vannaRatio >= entryBullish;
-			bool meetsBullishRetention = kineticRatio >= exitBullish && gexRatio >= exitBullish && dexRatio >= exitBullish && vannaRatio >= exitBullish;
+			bool meetsBullishEntry = kineticRatio >= entryBullish && dexRatio >= entryBullish && vannaRatio >= entryBullish;
+			bool meetsBullishRetention = kineticRatio >= exitBullish && dexRatio >= exitBullish && vannaRatio >= exitBullish;
 
 			if (_isBullishConfluenceRetained)
 			{
@@ -1394,8 +1360,8 @@ namespace VelocityHub
 				_isBullishConfluenceRetained = meetsBullishEntry;
 			}
 
-			bool meetsBearishEntry = kineticRatio <= entryBearish && gexRatio <= entryBearish && dexRatio <= entryBearish && vannaRatio <= entryBearish;
-			bool meetsBearishRetention = kineticRatio <= exitBearish && gexRatio <= exitBearish && dexRatio <= exitBearish && vannaRatio <= exitBearish;
+			bool meetsBearishEntry = kineticRatio <= entryBearish && dexRatio <= entryBearish && vannaRatio <= entryBearish;
+			bool meetsBearishRetention = kineticRatio <= exitBearish && dexRatio <= exitBearish && vannaRatio <= exitBearish;
 
 			if (_isBearishConfluenceRetained)
 			{
@@ -1414,7 +1380,7 @@ namespace VelocityHub
 			return (_isBullishConfluenceRetained, _isBearishConfluenceRetained);
 		}
 
-		private void CheckAlerts(double vol1Sum, double vol2Sum, double deltaSum, float kineticRatio, float gexRatio, float dexRatio, float vannaRatio, bool hasOptionsData, DateTime utcNow)
+		private void CheckAlerts(double vol1Sum, double vol2Sum, double deltaSum, float kineticRatio, float dexRatio, float vannaRatio, bool hasOptionsData, DateTime utcNow)
 		{
 			int cooldown = Math.Max(1, AlertCooldownSeconds);
 
@@ -1467,7 +1433,7 @@ namespace VelocityHub
 			// Alerta Confluencia
 			if (EnableConfluenceAlert && hasOptionsData)
 			{
-				(bool isBullishOptions, bool isBearishOptions) = EvaluateOptionsConfluenceWithHysteresis(kineticRatio, gexRatio, dexRatio, vannaRatio, hasOptionsData);
+				(bool isBullishOptions, bool isBearishOptions) = EvaluateOptionsConfluenceWithHysteresis(kineticRatio, dexRatio, vannaRatio, hasOptionsData);
 
 				bool isBullishSignal = isBullishOptions && deltaSum >= (double)ConfluenceMinDelta;
 				bool isBearishSignal = isBearishOptions && deltaSum <= (double)(-ConfluenceMinDelta);
@@ -1499,7 +1465,7 @@ namespace VelocityHub
 		{
 			return Math.Max(
 				Math.Max((double)HudVelocityInterval, (double)HudVelocityInterval2),
-				Math.Max((double)HudDeltaInterval, HudAvgVolMinutes * 60.0));
+				(double)HudDeltaInterval);
 		}
 
 		private void EvaluateAlertsFromTimer(DateTime utcNow)
@@ -1509,7 +1475,7 @@ namespace VelocityHub
 				return;
 			}
 
-			// SPEC-020: no recortar por debajo de la ventana más larga (incluye VOL 5m), o RenderHud pierde datos.
+			// SPEC-020: no recortar por debajo de la ventana más larga, o RenderHud pierde datos.
 			DateTime oldestTapeCutoff = utcNow.AddSeconds(-GetTapeRetentionSeconds());
 			while (_tapeTicksQueue.Count > 0 && _tapeTicksQueue.Peek().Item1 < oldestTapeCutoff)
 			{
@@ -1540,7 +1506,6 @@ namespace VelocityHub
 			}
 
 			float kineticRatio = 0.5f;
-			float gexRatio = 0.5f;
 			float dexRatio = 0.5f;
 			float vannaRatio = 0.5f;
 			bool hasOptionsData = false;
@@ -1548,31 +1513,23 @@ namespace VelocityHub
 			if (_isChainBaselineEstablished && _optionsSnapshotsQueue.Count > 0)
 			{
 				DateTime kineticCutoff = utcNow.AddSeconds(-KineticIntervalSeconds);
-				DateTime gexCutoff = utcNow.AddSeconds(-GexIntervalSeconds);
 				DateTime dexCutoff = utcNow.AddSeconds(-DexIntervalSeconds);
 				DateTime vannaCutoff = utcNow.AddSeconds(-VannaIntervalSeconds);
 
 				List<OptionsMetricSnapshot> snapshots = _optionsSnapshotsQueue.ToList();
 				OptionsMetricSnapshot latest = snapshots.LastOrDefault();
 				OptionsMetricSnapshot kRef = snapshots.OrderBy(s => Math.Abs((s.TimestampUtc - kineticCutoff).TotalMilliseconds)).FirstOrDefault();
-				OptionsMetricSnapshot gRef = snapshots.OrderBy(s => Math.Abs((s.TimestampUtc - gexCutoff).TotalMilliseconds)).FirstOrDefault();
 				OptionsMetricSnapshot dRef = snapshots.OrderBy(s => Math.Abs((s.TimestampUtc - dexCutoff).TotalMilliseconds)).FirstOrDefault();
 				OptionsMetricSnapshot vRef = snapshots.OrderBy(s => Math.Abs((s.TimestampUtc - vannaCutoff).TotalMilliseconds)).FirstOrDefault();
 
 				if (latest != null)
 				{
-					hasOptionsData = latest.KineticCall != 0.0 || latest.KineticPut != 0.0 || latest.GexCall != 0.0 || latest.GexPut != 0.0;
+					hasOptionsData = latest.KineticCall != 0.0 || latest.KineticPut != 0.0 || latest.DexCall != 0.0 || latest.DexPut != 0.0 || latest.VannaCall != 0.0 || latest.VannaPut != 0.0;
 					if (kRef != null)
 					{
 						double c = Math.Max(0.0, latest.KineticCall - kRef.KineticCall);
 						double p = Math.Max(0.0, latest.KineticPut - kRef.KineticPut);
 						if (c + p > 0.0) kineticRatio = (float)(c / (c + p));
-					}
-					if (gRef != null)
-					{
-						double c = Math.Max(0.0, latest.GexCall - gRef.GexCall);
-						double p = Math.Max(0.0, latest.GexPut - gRef.GexPut);
-						if (c + p > 0.0) gexRatio = (float)(c / (c + p));
 					}
 					if (dRef != null)
 					{
@@ -1589,7 +1546,7 @@ namespace VelocityHub
 				}
 			}
 
-			CheckAlerts(vol1Sum, vol2Sum, deltaSum, kineticRatio, gexRatio, dexRatio, vannaRatio, hasOptionsData, utcNow);
+			CheckAlerts(vol1Sum, vol2Sum, deltaSum, kineticRatio, dexRatio, vannaRatio, hasOptionsData, utcNow);
 		}
 
 		// -------------------------------------------------------------------------
@@ -1763,12 +1720,10 @@ namespace VelocityHub
 			double vol1Sum = 0.0;
 			double deltaSum = 0.0;
 			double vol2Sum = 0.0;
-			double avgVolSum = 0.0;
 			DateTime utcNow = DateTime.UtcNow;
 			DateTime vel1Cutoff = utcNow.AddSeconds(-HudVelocityInterval);
 			DateTime deltaCutoff = utcNow.AddSeconds(-HudDeltaInterval);
 			DateTime vel2Cutoff = utcNow.AddSeconds(-HudVelocityInterval2);
-			DateTime avgVolCutoff = utcNow.AddMinutes(-HudAvgVolMinutes);
 			DateTime oldestTickCutoff = vel1Cutoff;
 			if (deltaCutoff < oldestTickCutoff)
 			{
@@ -1778,18 +1733,11 @@ namespace VelocityHub
 			{
 				oldestTickCutoff = vel2Cutoff;
 			}
-			if (avgVolCutoff < oldestTickCutoff)
-			{
-				oldestTickCutoff = avgVolCutoff;
-			}
 			DateTime kineticCutoff = utcNow.AddSeconds(-KineticIntervalSeconds);
-			DateTime gexCutoff = utcNow.AddSeconds(-GexIntervalSeconds);
 			DateTime dexCutoff = utcNow.AddSeconds(-DexIntervalSeconds);
 			DateTime vannaCutoff = utcNow.AddSeconds(-VannaIntervalSeconds);
 			double kineticCallDelta = 0.0;
 			double kineticPutDelta = 0.0;
-			double gexCallDelta = 0.0;
-			double gexPutDelta = 0.0;
 			double dexCallDelta = 0.0;
 			double dexPutDelta = 0.0;
 			double vannaCallDelta = 0.0;
@@ -1814,16 +1762,8 @@ namespace VelocityHub
 					{
 						vol2Sum += tick.Item2;
 					}
-					if (tick.Item1 >= avgVolCutoff)
-					{
-						avgVolSum += tick.Item2;
-					}
 				}
 				DateTime oldestOptionCutoff = kineticCutoff;
-				if (gexCutoff < oldestOptionCutoff)
-				{
-					oldestOptionCutoff = gexCutoff;
-				}
 				if (dexCutoff < oldestOptionCutoff)
 				{
 					oldestOptionCutoff = dexCutoff;
@@ -1839,7 +1779,6 @@ namespace VelocityHub
 				List<OptionsMetricSnapshot> snapshots = _optionsSnapshotsQueue.ToList();
 				OptionsMetricSnapshot latestSnapshot = snapshots.LastOrDefault();
 				OptionsMetricSnapshot kineticRef = ((snapshots.Count > 0) ? snapshots.OrderBy((OptionsMetricSnapshot s) => Math.Abs((s.TimestampUtc - kineticCutoff).TotalMilliseconds)).First() : null);
-				OptionsMetricSnapshot gexRef = ((snapshots.Count > 0) ? snapshots.OrderBy((OptionsMetricSnapshot s) => Math.Abs((s.TimestampUtc - gexCutoff).TotalMilliseconds)).First() : null);
 				OptionsMetricSnapshot dexRef = ((snapshots.Count > 0) ? snapshots.OrderBy((OptionsMetricSnapshot s) => Math.Abs((s.TimestampUtc - dexCutoff).TotalMilliseconds)).First() : null);
 				OptionsMetricSnapshot vannaRef = ((snapshots.Count > 0) ? snapshots.OrderBy((OptionsMetricSnapshot s) => Math.Abs((s.TimestampUtc - vannaCutoff).TotalMilliseconds)).First() : null);
 				if (latestSnapshot != null && _isChainBaselineEstablished)
@@ -1848,11 +1787,6 @@ namespace VelocityHub
 					{
 						kineticCallDelta = Math.Max(0.0, latestSnapshot.KineticCall - kineticRef.KineticCall);
 						kineticPutDelta = Math.Max(0.0, latestSnapshot.KineticPut - kineticRef.KineticPut);
-					}
-					if (gexRef != null)
-					{
-						gexCallDelta = Math.Max(0.0, latestSnapshot.GexCall - gexRef.GexCall);
-						gexPutDelta = Math.Max(0.0, latestSnapshot.GexPut - gexRef.GexPut);
 					}
 					if (dexRef != null)
 					{
@@ -1867,19 +1801,13 @@ namespace VelocityHub
 				}
 			}
 			bool hasKineticData = _latestOptionsSnapshot.KineticCall != 0.0 || _latestOptionsSnapshot.KineticPut != 0.0;
-			bool hasGexData = _latestOptionsSnapshot.GexCall != 0.0 || _latestOptionsSnapshot.GexPut != 0.0;
 			bool hasDexData = _latestOptionsSnapshot.DexCall != 0.0 || _latestOptionsSnapshot.DexPut != 0.0;
 			bool hasVannaData = _latestOptionsSnapshot.VannaCall != 0.0 || _latestOptionsSnapshot.VannaPut != 0.0;
 			(string, Color, float) kineticCell = FormatOptionMetricCell(kineticCallDelta, kineticPutDelta, hasKineticData, _latestOptionsSnapshot.KineticEma);
-			(string, Color, float) gexCell = FormatOptionMetricCell(gexCallDelta, gexPutDelta, hasGexData, _latestOptionsSnapshot.GexEma);
 			(string, Color, float) dexCell = FormatOptionMetricCell(dexCallDelta, dexPutDelta, hasDexData, _latestOptionsSnapshot.DexEma);
 			(string, Color, float) vannaCell = FormatOptionMetricCell(vannaCallDelta, vannaPutDelta, hasVannaData, _latestOptionsSnapshot.VannaEma);
-			if (HudAvgVolMinutes > 0)
-			{
-				_ = avgVolSum / (double)HudAvgVolMinutes;
-			}
-			(bool isBullishOptionsConfluence, bool isBearishOptionsConfluence) = EvaluateOptionsConfluenceWithHysteresis(kineticCell.Item3, gexCell.Item3, dexCell.Item3, vannaCell.Item3, hasKineticData);
-			CheckAlerts(vol1Sum, vol2Sum, deltaSum, kineticCell.Item3, gexCell.Item3, dexCell.Item3, vannaCell.Item3, hasKineticData, utcNow);
+			(bool isBullishOptionsConfluence, bool isBearishOptionsConfluence) = EvaluateOptionsConfluenceWithHysteresis(kineticCell.Item3, dexCell.Item3, vannaCell.Item3, hasKineticData);
+			CheckAlerts(vol1Sum, vol2Sum, deltaSum, kineticCell.Item3, dexCell.Item3, vannaCell.Item3, hasKineticData, utcNow);
 			float scale = (float)HudScale;
 			float hudWidth = (float)HudWidth * scale;
 			float baseHudHeight = (ShowOptionsRow ? ((float)HudHeight * scale) : ((float)HudHeight / 2f * scale));
@@ -1960,10 +1888,10 @@ namespace VelocityHub
 					g.DrawPath(borderPen, path);
 				}
 			}
-			float colWidth = hudWidth / 4f;
+			float colWidth = hudWidth / 3f;
 			using (Pen separatorPen = new Pen(Color.FromArgb((int)(30.599998f * ((float)HudOpacity / 100f)), SeparatorColor), 1f))
 			{
-				for (int colIdx = 1; colIdx <= 3; colIdx++)
+				for (int colIdx = 1; colIdx <= 2; colIdx++)
 				{
 					g.DrawLine(separatorPen, hudX + (float)colIdx * colWidth, hudY + 15f * scale, hudX + (float)colIdx * colWidth, hudY + baseHudHeight - 5f * scale);
 				}
@@ -2020,14 +1948,6 @@ namespace VelocityHub
 				{
 					DrawAutoFitText(g, FormatVolumeNumber(vol2Sum), valueFont, vol2Brush, col3X - 2f * scale, row1Y + valueOffsetY, maxValueWidth, scale);
 				}
-				float col4X = hudX + 3f * colWidth + cellPaddingX;
-				g.DrawString("VOL /", labelFont, labelBrush, col4X, row1Y + labelOffsetY);
-				float vol3LabelW = g.MeasureString("VOL /", labelFont).Width + 2f * scale;
-				g.DrawString($"{HudAvgVolMinutes}m", timeFont, timeBrush, col4X + vol3LabelW, row1Y + labelOffsetY);
-				using (SolidBrush avgVolBrush = new SolidBrush(Color.FromArgb(alpha, AvgVolColor)))
-				{
-					DrawAutoFitText(g, FormatVolumeNumber(avgVolSum), valueFont, avgVolBrush, col4X - 2f * scale, row1Y + valueOffsetY, maxValueWidth, scale);
-				}
 				if (ShowOptionsRow)
 				{
 					float row2Y = hudY + rowHeight;
@@ -2070,30 +1990,21 @@ namespace VelocityHub
 						DrawAutoFitText(g, kineticCell.Item1, valueFont, kineticBrush, optCol1X - 2f * scale, row2Y + valueOffsetY, maxValueWidth, scale);
 					}
 					float optCol2X = hudX + colWidth + cellPaddingX;
-					g.DrawString("GEX /", labelFont, labelBrush, optCol2X, row2Y + labelOffsetY);
-					float gexLabelW = g.MeasureString("GEX /", labelFont).Width + 2f * scale;
-					g.DrawString($"{GexIntervalSeconds}s", timeFont, timeBrush, optCol2X + gexLabelW, row2Y + labelOffsetY);
-					DrawOptionRatio(gexCell.Item3, hasGexData, hudX + 2f * colWidth);
-					using (SolidBrush gexBrush = new SolidBrush(Color.FromArgb(alpha, gexCell.Item2)))
-					{
-						DrawAutoFitText(g, gexCell.Item1, valueFont, gexBrush, optCol2X - 2f * scale, row2Y + valueOffsetY, maxValueWidth, scale);
-					}
-					float optCol3X = hudX + 2f * colWidth + cellPaddingX;
-					g.DrawString("DEX /", labelFont, labelBrush, optCol3X, row2Y + labelOffsetY);
+					g.DrawString("DEX /", labelFont, labelBrush, optCol2X, row2Y + labelOffsetY);
 					float dexLabelW = g.MeasureString("DEX /", labelFont).Width + 2f * scale;
-					g.DrawString($"{DexIntervalSeconds}s", timeFont, timeBrush, optCol3X + dexLabelW, row2Y + labelOffsetY);
-					DrawOptionRatio(dexCell.Item3, hasDexData, hudX + 3f * colWidth);
+					g.DrawString($"{DexIntervalSeconds}s", timeFont, timeBrush, optCol2X + dexLabelW, row2Y + labelOffsetY);
+					DrawOptionRatio(dexCell.Item3, hasDexData, hudX + 2f * colWidth);
 					using (SolidBrush dexBrush = new SolidBrush(Color.FromArgb(alpha, dexCell.Item2)))
 					{
-						DrawAutoFitText(g, dexCell.Item1, valueFont, dexBrush, optCol3X - 2f * scale, row2Y + valueOffsetY, maxValueWidth, scale);
+						DrawAutoFitText(g, dexCell.Item1, valueFont, dexBrush, optCol2X - 2f * scale, row2Y + valueOffsetY, maxValueWidth, scale);
 					}
-					float optCol4X = hudX + 3f * colWidth + cellPaddingX;
-					g.DrawString("VANNA /", labelFont, labelBrush, optCol4X, row2Y + labelOffsetY);
+					float optCol3X = hudX + 2f * colWidth + cellPaddingX;
+					g.DrawString("VANNA /", labelFont, labelBrush, optCol3X, row2Y + labelOffsetY);
 					float vannaLabelW = g.MeasureString("VANNA /", labelFont).Width + 2f * scale;
-					g.DrawString($"{VannaIntervalSeconds}s", timeFont, timeBrush, optCol4X + vannaLabelW, row2Y + labelOffsetY);
+					g.DrawString($"{VannaIntervalSeconds}s", timeFont, timeBrush, optCol3X + vannaLabelW, row2Y + labelOffsetY);
 					DrawOptionRatio(vannaCell.Item3, hasVannaData, hudX + hudWidth);
 					using SolidBrush vannaBrush = new SolidBrush(Color.FromArgb(alpha, vannaCell.Item2));
-					DrawAutoFitText(g, vannaCell.Item1, valueFont, vannaBrush, optCol4X - 2f * scale, row2Y + valueOffsetY, maxValueWidth, scale);
+					DrawAutoFitText(g, vannaCell.Item1, valueFont, vannaBrush, optCol3X - 2f * scale, row2Y + valueOffsetY, maxValueWidth, scale);
 				}
 			}
 			// Footer Status Bar

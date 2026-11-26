@@ -112,7 +112,7 @@ namespace VelocityHub
 				BackColor = Color.FromArgb(255, bg.R, bg.G, bg.B);
 
 				Opacity = Math.Min(1.0, Math.Max(0.2, _indicator.HudOpacity / 100.0));
-				Text = "Velocity HUB - Floating HUD";
+				Text = "VelocityHubSG - Floating HUD";
 
 				InitContextMenu();
 				UpdateSize();

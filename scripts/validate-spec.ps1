@@ -176,15 +176,15 @@ else {
 # -------------------------------------------------------------------------
 Write-Host "`n[4/4] Verificando Artefacto Compilado y Despliegue..." -ForegroundColor Yellow
 
-$localDll = "$ProjectRoot\bin\$Configuration\net8.0-windows7.0\VelocityHub-vX.dll"
+$localDll = "$ProjectRoot\bin\$Configuration\net8.0-windows7.0\VelocityHubSG.dll"
 Assert-Condition (Test-Path $localDll) `
     "Binario local generado: $localDll" `
     "No se encontro el binario compilado en $localDll"
 
 $quantowerDeployDir = "C:\AMP Quantower\Settings\Scripts\Indicators"
-$quantowerDeployDll = "$quantowerDeployDir\VelocityHub-vX.dll"
-$quantowerDeployPdb = "$quantowerDeployDir\VelocityHub-vX.pdb"
-$quantowerDeployDeps = "$quantowerDeployDir\VelocityHub-vX.deps.json"
+$quantowerDeployDll = "$quantowerDeployDir\VelocityHubSG.dll"
+$quantowerDeployPdb = "$quantowerDeployDir\VelocityHubSG.pdb"
+$quantowerDeployDeps = "$quantowerDeployDir\VelocityHubSG.deps.json"
 $onlyTargetDllCopied = [bool]($csprojContent -match 'SourceFiles="\$\(TargetPath\)"')
 
 Assert-Condition $onlyTargetDllCopied `
@@ -198,7 +198,7 @@ if (Test-Path $quantowerDeployDir) {
 
     $noExtraArtifacts = (-not (Test-Path $quantowerDeployPdb)) -and (-not (Test-Path $quantowerDeployDeps))
     Assert-Condition $noExtraArtifacts `
-        "Limpieza Deploy: Solo existe VelocityHub-vX.dll (sin .pdb ni .deps.json en Quantower)." `
+        "Limpieza Deploy: Solo existe VelocityHubSG.dll (sin .pdb ni .deps.json en Quantower)." `
         "Se encontraron archivos residuales (.pdb o .deps.json) en la carpeta de Quantower."
 }
 else {
