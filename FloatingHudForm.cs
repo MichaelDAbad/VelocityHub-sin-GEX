@@ -203,9 +203,8 @@ namespace VelocityHub
 			try
 			{
 				float scale = (float)_indicator.HudScale;
-				float footerHeight = 28f * scale;
 				int w = (int)Math.Ceiling(_indicator.HudWidth * scale);
-				int h = (int)Math.Ceiling((_indicator.ShowOptionsRow ? (_indicator.HudHeight * scale) : (_indicator.HudHeight / 2f * scale)) + footerHeight);
+				int h = _indicator.ComputeFloatingClientHeight();
 
 				w = Math.Max(120, w);
 				h = Math.Max(50, h);

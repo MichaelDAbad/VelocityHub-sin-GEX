@@ -57,19 +57,25 @@ namespace VelocityHub
 		private Symbol _subscribedSymbol;
 		private string _lastKnownSymbolName = "";
 
+		// SPEC-024: estado independiente por activo (cadena 0DTE ATM +/- 15). Protegido por lock (_dataLock).
+		private class AssetChain
+		{
+			public string Name;
+			public InstrumentPreset Preset;
+			public string RtdUnderlying;
+			public double CurrentAtmStrike;
+			public bool IsChainSubscribed;
+			public bool IsBaselineEstablished;
+			public DateTime ChainSubscribedUtc = DateTime.MinValue;
+			public readonly List<(string callSym, string putSym)> StrikePairs = new List<(string, string)>();
+			public readonly Queue<OptionsMetricSnapshot> Snapshots = new Queue<OptionsMetricSnapshot>();
+			public OptionsMetricSnapshot Latest = new OptionsMetricSnapshot();
+		}
+
 		// 3. Opciones 0DTE (Fila 2)
 		private TosRtdClient _rtdClient;
-		private InstrumentPreset _instrumentPreset;
-		private string _rtdUnderlyingSymbol;
-		private string _lastGexUnderlying;
-		private double _currentAtmStrike;
-		private bool _isChainSubscribed;
-		private bool _isChainBaselineEstablished;
-		private DateTime _chainSubscribedTimeUtc = DateTime.MinValue;
-		private readonly List<(string callSym, string putSym)> _subscribedStrikePairs = new List<(string, string)>();
+		private readonly List<AssetChain> _chains = new List<AssetChain>();
 		private System.Timers.Timer _optionsPollTimer;
-		private readonly Queue<OptionsMetricSnapshot> _optionsSnapshotsQueue = new Queue<OptionsMetricSnapshot>();
-		private OptionsMetricSnapshot _latestOptionsSnapshot = new OptionsMetricSnapshot();
 
 		// 4. Alertas y Sonido
 		private DateTime _lastVel1AlertUtc;
@@ -142,6 +148,15 @@ namespace VelocityHub
 		// =========================================================================
 		[InputParameter("Símbolo Subyacente", 50, -2147483648.0, 2147483647.0, 0.01, 2, null)]
 		public string GexUnderlying { get; set; } = "SPX";
+
+		[InputParameter("Activo 2 (opcional)", 55, -2147483648.0, 2147483647.0, 0.01, 2, null)]
+		public string GexUnderlying2 { get; set; } = "QQQ";
+
+		[InputParameter("Activo 3 (opcional)", 56, -2147483648.0, 2147483647.0, 0.01, 2, null)]
+		public string GexUnderlying3 { get; set; } = "SPY";
+
+		[InputParameter("Activo 4 (opcional)", 57, -2147483648.0, 2147483647.0, 0.01, 2, null)]
+		public string GexUnderlying4 { get; set; } = "";
 
 		[InputParameter("Intervalo KINETIC (s)", 51, -2147483648.0, 2147483647.0, 0.01, 2, null)]
 		public int KineticIntervalSeconds { get; set; } = 15;
@@ -684,9 +699,6 @@ namespace VelocityHub
 				{
 					try
 					{
-						_lastGexUnderlying = GexUnderlying;
-						_instrumentPreset = InstrumentPreset.GetByName(GexUnderlying);
-						_rtdUnderlyingSymbol = _instrumentPreset?.GetRtdUnderlying() ?? GexUnderlying;
 						EnsureRtdClient();
 						_optionsPollTimer = new System.Timers.Timer(500.0);
 						_optionsPollTimer.Elapsed += OnOptionsPollTimerElapsed;
@@ -725,10 +737,13 @@ namespace VelocityHub
 			lock (_dataLock)
 			{
 				_tapeTicksQueue.Clear();
-				_optionsSnapshotsQueue.Clear();
+				foreach (AssetChain chain in _chains)
+				{
+					chain.Snapshots.Clear();
+					chain.IsBaselineEstablished = false;
+					chain.ChainSubscribedUtc = DateTime.MinValue;
+				}
 			}
-			_isChainBaselineEstablished = false;
-			_chainSubscribedTimeUtc = DateTime.MinValue;
 
 			if (_subscribedSymbol != null)
 			{
@@ -789,7 +804,7 @@ namespace VelocityHub
 			lock (_dataLock)
 			{
 				_tapeTicksQueue.Clear();
-				_optionsSnapshotsQueue.Clear();
+				_chains.Clear();
 			}
 			if (_optionsPollTimer != null)
 			{
@@ -805,12 +820,6 @@ namespace VelocityHub
 			{
 			}
 			_rtdClient = null;
-			_isChainSubscribed = false;
-			_isChainBaselineEstablished = false;
-			_chainSubscribedTimeUtc = DateTime.MinValue;
-			_currentAtmStrike = 0.0;
-			_lastGexUnderlying = null;
-			_subscribedStrikePairs.Clear();
 			base.Dispose();
 		}
 
@@ -975,23 +984,115 @@ namespace VelocityHub
 		// -------------------------------------------------------------------------
 		// Bloque 3: Opciones 0DTE - Fila 2 (Muestreo RTD, Fórmulas y Celdas)
 		// -------------------------------------------------------------------------
+		private const float MatrixHeaderBaseHeight = 24f;
+		private const float MatrixRowBaseHeight = 26f;
+
+		// SPEC-024: vista inmutable de las 3 métricas de un activo para el HUD y el motor de alertas.
+		private struct AssetMetricsView
+		{
+			public string Name;
+			public bool HasChain;
+			public bool HasAnyData;
+			public float KineticRatio;
+			public float DexRatio;
+			public float VannaRatio;
+			public bool KineticFlow;
+			public bool DexFlow;
+			public bool VannaFlow;
+			public bool KineticSpike;
+			public bool DexSpike;
+			public bool VannaSpike;
+		}
+
+		// SPEC-024: activos configurados (slots 1..4), sin vacíos ni duplicados; SPX si todos están vacíos.
+		internal List<string> GetConfiguredAssetNames()
+		{
+			List<string> names = new List<string>();
+			string[] slots = new string[4] { GexUnderlying, GexUnderlying2, GexUnderlying3, GexUnderlying4 };
+			foreach (string rawName in slots)
+			{
+				string name = (rawName ?? "").Trim();
+				if (name.Length == 0)
+				{
+					continue;
+				}
+				bool isDuplicate = false;
+				foreach (string existing in names)
+				{
+					if (string.Equals(existing, name, StringComparison.OrdinalIgnoreCase))
+					{
+						isDuplicate = true;
+						break;
+					}
+				}
+				if (!isDuplicate)
+				{
+					names.Add(name);
+				}
+			}
+			if (names.Count == 0)
+			{
+				names.Add("SPX");
+			}
+			return names;
+		}
+
+		// SPEC-024: alto de la zona de datos (cinta + matriz) sin el pie; compartido por RenderHud y FloatingHudForm.
+		internal float ComputeBaseHudHeight(float scale, int assetCount)
+		{
+			float tapeHeight = (float)HudHeight / 2f * scale;
+			if (!ShowOptionsRow)
+			{
+				return tapeHeight;
+			}
+			return tapeHeight + (MatrixHeaderBaseHeight + MatrixRowBaseHeight * (float)assetCount) * scale;
+		}
+
+		internal int ComputeFloatingClientHeight()
+		{
+			float scale = (float)HudScale;
+			return (int)Math.Ceiling(ComputeBaseHudHeight(scale, GetConfiguredAssetNames().Count) + 28f * scale);
+		}
+
 		private void EnsureRtdClient()
 		{
 			if (_rtdClient == null)
 			{
 				_rtdClient = new TosRtdClient();
 				_rtdClient.Start();
-				if (!string.IsNullOrEmpty(_rtdUnderlyingSymbol))
+				List<string> underlyings = new List<string>();
+				lock (_dataLock)
 				{
-					_rtdClient.Subscribe("LAST", _rtdUnderlyingSymbol);
-					_rtdClient.Subscribe("MARK", _rtdUnderlyingSymbol);
-					_rtdClient.Subscribe("CLOSE", _rtdUnderlyingSymbol);
+					foreach (AssetChain chain in _chains)
+					{
+						// Cliente nuevo: se debe reconstruir cada cadena desde cero.
+						chain.IsChainSubscribed = false;
+						chain.IsBaselineEstablished = false;
+						chain.ChainSubscribedUtc = DateTime.MinValue;
+						underlyings.Add(chain.RtdUnderlying);
+					}
+				}
+				foreach (string underlying in underlyings)
+				{
+					SubscribeUnderlying(underlying);
 				}
 			}
 			else if (!_rtdClient.IsConnected)
 			{
 				_rtdClient.Start();
 			}
+		}
+
+		private void SubscribeUnderlying(string rtdUnderlying)
+		{
+			TosRtdClient rtd = _rtdClient;
+			if (rtd == null || string.IsNullOrEmpty(rtdUnderlying))
+			{
+				return;
+			}
+			rtd.Subscribe("LAST", rtdUnderlying);
+			rtd.Subscribe("MARK", rtdUnderlying);
+			rtd.Subscribe("CLOSE", rtdUnderlying);
 		}
 
 		private void OnOptionsPollTimerElapsed(object sender, ElapsedEventArgs e)
@@ -1006,55 +1107,147 @@ namespace VelocityHub
 			}
 		}
 
-		private void OnOptionsPollTimerElapsedCore()
+		// SPEC-024: reconcilia _chains con los slots de activos configurados (las llamadas RTD van fuera del lock).
+		private void SyncChains()
 		{
-			if (_lastGexUnderlying == null || !string.Equals(GexUnderlying, _lastGexUnderlying, StringComparison.OrdinalIgnoreCase) || _instrumentPreset == null)
+			List<string> desiredNames = GetConfiguredAssetNames();
+			List<string> unsubscribePrefixes = new List<string>();
+			List<string> newUnderlyings = new List<string>();
+			lock (_dataLock)
 			{
-				if (_instrumentPreset != null && _rtdClient != null)
+				for (int i = _chains.Count - 1; i >= 0; i--)
 				{
-					string oldPrefix = _instrumentPreset.GetOptionUnsubscribePrefix();
-					_rtdClient.UnsubscribePrefix(oldPrefix);
+					AssetChain existing = _chains[i];
+					bool stillWanted = false;
+					foreach (string desiredName in desiredNames)
+					{
+						if (string.Equals(desiredName, existing.Name, StringComparison.OrdinalIgnoreCase))
+						{
+							stillWanted = true;
+							break;
+						}
+					}
+					if (!stillWanted)
+					{
+						unsubscribePrefixes.Add(existing.Preset.GetOptionUnsubscribePrefix());
+						_chains.RemoveAt(i);
+					}
 				}
-
-				_currentAtmStrike = 0.0;
-				_isChainSubscribed = false;
-				_isChainBaselineEstablished = false;
-				_chainSubscribedTimeUtc = DateTime.MinValue;
-				_subscribedStrikePairs.Clear();
-				lock (_dataLock)
+				foreach (string desiredName in desiredNames)
 				{
-					_optionsSnapshotsQueue.Clear();
-				}
-
-				_lastGexUnderlying = GexUnderlying;
-				_instrumentPreset = InstrumentPreset.GetByName(GexUnderlying);
-				_rtdUnderlyingSymbol = _instrumentPreset?.GetRtdUnderlying() ?? GexUnderlying;
-
-				if (_rtdClient != null && !string.IsNullOrEmpty(_rtdUnderlyingSymbol))
-				{
-					_rtdClient.Subscribe("LAST", _rtdUnderlyingSymbol);
-					_rtdClient.Subscribe("MARK", _rtdUnderlyingSymbol);
-					_rtdClient.Subscribe("CLOSE", _rtdUnderlyingSymbol);
+					if (FindChain(desiredName) != null)
+					{
+						continue;
+					}
+					InstrumentPreset preset = InstrumentPreset.GetByName(desiredName);
+					if (preset == null)
+					{
+						continue;
+					}
+					AssetChain created = new AssetChain
+					{
+						Name = desiredName,
+						Preset = preset,
+						RtdUnderlying = preset.GetRtdUnderlying() ?? desiredName
+					};
+					_chains.Add(created);
+					newUnderlyings.Add(created.RtdUnderlying);
 				}
 			}
+			TosRtdClient rtd = _rtdClient;
+			if (rtd != null)
+			{
+				foreach (string prefix in unsubscribePrefixes)
+				{
+					rtd.UnsubscribePrefix(prefix);
+				}
+			}
+			foreach (string underlying in newUnderlyings)
+			{
+				SubscribeUnderlying(underlying);
+			}
+		}
 
+		// Requiere lock (_dataLock) en el llamador.
+		private AssetChain FindChain(string name)
+		{
+			foreach (AssetChain chain in _chains)
+			{
+				if (string.Equals(chain.Name, name, StringComparison.OrdinalIgnoreCase))
+				{
+					return chain;
+				}
+			}
+			return null;
+		}
+
+		private static OptionsMetricSnapshot NearestSnapshot(IEnumerable<OptionsMetricSnapshot> snapshots, DateTime target)
+		{
+			OptionsMetricSnapshot best = null;
+			double bestDistance = double.MaxValue;
+			foreach (OptionsMetricSnapshot snapshot in snapshots)
+			{
+				double distance = Math.Abs((snapshot.TimestampUtc - target).TotalMilliseconds);
+				if (distance < bestDistance)
+				{
+					bestDistance = distance;
+					best = snapshot;
+				}
+			}
+			return best;
+		}
+
+		private void OnOptionsPollTimerElapsedCore()
+		{
 			EnsureRtdClient();
-			if (_rtdClient == null || !_rtdClient.IsConnected || _instrumentPreset == null)
+			SyncChains();
+			TosRtdClient rtd = _rtdClient;
+			if (rtd == null || !rtd.IsConnected)
 			{
 				return;
 			}
+			List<AssetChain> chains;
+			lock (_dataLock)
+			{
+				chains = new List<AssetChain>(_chains);
+			}
+			foreach (AssetChain chain in chains)
+			{
+				try
+				{
+					PollChain(chain);
+				}
+				catch
+				{
+				}
+			}
+			lock (_dataLock)
+			{
+				EvaluateAlertsFromTimer(DateTime.UtcNow);
+			}
+		}
+
+		private void PollChain(AssetChain chain)
+		{
+			TosRtdClient rtd = _rtdClient;
+			InstrumentPreset preset = chain.Preset;
+			if (rtd == null || preset == null)
+			{
+				return;
+			}
+			string rtdUnderlying = chain.RtdUnderlying;
 			double spotPrice = 0.0;
 			double markPrice;
 			double closePrice;
-			if (_rtdClient.Values.TryGetValue(_rtdUnderlyingSymbol + ":LAST", out var lastPrice) && lastPrice > 0.0)
+			if (rtd.Values.TryGetValue(rtdUnderlying + ":LAST", out var lastPrice) && lastPrice > 0.0)
 			{
 				spotPrice = lastPrice;
 			}
-			else if (_rtdClient.Values.TryGetValue(_rtdUnderlyingSymbol + ":MARK", out markPrice) && markPrice > 0.0)
+			else if (rtd.Values.TryGetValue(rtdUnderlying + ":MARK", out markPrice) && markPrice > 0.0)
 			{
 				spotPrice = markPrice;
 			}
-			else if (_rtdClient.Values.TryGetValue(_rtdUnderlyingSymbol + ":CLOSE", out closePrice) && closePrice > 0.0)
+			else if (rtd.Values.TryGetValue(rtdUnderlying + ":CLOSE", out closePrice) && closePrice > 0.0)
 			{
 				spotPrice = closePrice;
 			}
@@ -1062,35 +1255,35 @@ namespace VelocityHub
 			{
 				return;
 			}
-			double candidateAtm = OptionSymbolBuilder.CalcATM(spotPrice, _instrumentPreset.StrikeInterval);
-			if (_currentAtmStrike != 0.0 && Math.Abs(spotPrice - _currentAtmStrike) <= _instrumentPreset.StrikeInterval * 0.75)
+			double candidateAtm = OptionSymbolBuilder.CalcATM(spotPrice, preset.StrikeInterval);
+			if (chain.CurrentAtmStrike != 0.0 && Math.Abs(spotPrice - chain.CurrentAtmStrike) <= preset.StrikeInterval * 0.75)
 			{
-				candidateAtm = _currentAtmStrike;
+				candidateAtm = chain.CurrentAtmStrike;
 			}
-			if (!_isChainSubscribed || (candidateAtm != _currentAtmStrike && Math.Abs(spotPrice - _currentAtmStrike) > _instrumentPreset.StrikeInterval * 0.65))
+			if (!chain.IsChainSubscribed || (candidateAtm != chain.CurrentAtmStrike && Math.Abs(spotPrice - chain.CurrentAtmStrike) > preset.StrikeInterval * 0.65))
 			{
-				_currentAtmStrike = candidateAtm;
+				chain.CurrentAtmStrike = candidateAtm;
 				DateTime expDate = OptionSymbolBuilder.Get0DteExpiration(OptionSymbolBuilder.GetEasternTime());
-				_subscribedStrikePairs.Clear();
+				chain.StrikePairs.Clear();
 				for (int i = -15; i <= 15; i++)
 				{
-					double strike = _currentAtmStrike + (double)i * _instrumentPreset.StrikeInterval;
-					string callSymbol = OptionSymbolBuilder.BuildSymbol(_instrumentPreset, expDate, strike, OptionType.Call);
-					string putSymbol = OptionSymbolBuilder.BuildSymbol(_instrumentPreset, expDate, strike, OptionType.Put);
-					_subscribedStrikePairs.Add((callSymbol, putSymbol));
+					double strike = chain.CurrentAtmStrike + (double)i * preset.StrikeInterval;
+					string callSymbol = OptionSymbolBuilder.BuildSymbol(preset, expDate, strike, OptionType.Call);
+					string putSymbol = OptionSymbolBuilder.BuildSymbol(preset, expDate, strike, OptionType.Put);
+					chain.StrikePairs.Add((callSymbol, putSymbol));
 					string[] quoteTypes = new string[5] { "VOLUME", "BID", "ASK", "LAST", "DELTA" };
 					foreach (string quoteType in quoteTypes)
 					{
-						_rtdClient.Subscribe(quoteType, callSymbol);
-						_rtdClient.Subscribe(quoteType, putSymbol);
+						rtd.Subscribe(quoteType, callSymbol);
+						rtd.Subscribe(quoteType, putSymbol);
 					}
 				}
-				_isChainSubscribed = true;
-				_isChainBaselineEstablished = false;
-				_chainSubscribedTimeUtc = DateTime.UtcNow;
+				chain.IsChainSubscribed = true;
+				chain.IsBaselineEstablished = false;
+				chain.ChainSubscribedUtc = DateTime.UtcNow;
 				lock (_dataLock)
 				{
-					_optionsSnapshotsQueue.Clear();
+					chain.Snapshots.Clear();
 				}
 			}
 			double kineticCallSum = 0.0;
@@ -1099,19 +1292,19 @@ namespace VelocityHub
 			double dexPutSum = 0.0;
 			double vannaCallSum = 0.0;
 			double vannaPutSum = 0.0;
-			foreach (var (callSym, putSym) in _subscribedStrikePairs)
+			foreach (var (callSym, putSym) in chain.StrikePairs)
 			{
-				_rtdClient.Values.TryGetValue(callSym + ":BID", out var callBid);
-				_rtdClient.Values.TryGetValue(callSym + ":ASK", out var callAsk);
-				_rtdClient.Values.TryGetValue(callSym + ":VOLUME", out var callVolume);
-				_rtdClient.Values.TryGetValue(callSym + ":DELTA", out var callDelta);
-				_rtdClient.Values.TryGetValue(putSym + ":BID", out var putBid);
-				_rtdClient.Values.TryGetValue(putSym + ":ASK", out var putAsk);
-				_rtdClient.Values.TryGetValue(putSym + ":VOLUME", out var putVolume);
-				_rtdClient.Values.TryGetValue(putSym + ":DELTA", out var putDelta);
+				rtd.Values.TryGetValue(callSym + ":BID", out var callBid);
+				rtd.Values.TryGetValue(callSym + ":ASK", out var callAsk);
+				rtd.Values.TryGetValue(callSym + ":VOLUME", out var callVolume);
+				rtd.Values.TryGetValue(callSym + ":DELTA", out var callDelta);
+				rtd.Values.TryGetValue(putSym + ":BID", out var putBid);
+				rtd.Values.TryGetValue(putSym + ":ASK", out var putAsk);
+				rtd.Values.TryGetValue(putSym + ":VOLUME", out var putVolume);
+				rtd.Values.TryGetValue(putSym + ":DELTA", out var putDelta);
 				double callMid = (callBid + callAsk) / 2.0;
 				double putMid = (putBid + putAsk) / 2.0;
-				double contractMultiplier = _instrumentPreset.ContractMultiplier;
+				double contractMultiplier = preset.ContractMultiplier;
 				double callHarmonic = ((callBid + callAsk != 0.0) ? (callBid * callAsk / (callBid + callAsk)) : callMid);
 				double callWeightedVol = ((callHarmonic != 0.0) ? (callVolume * (callMid / callHarmonic)) : callVolume);
 				kineticCallSum += ((callWeightedVol < 20000000.0 && callMid > 0.0) ? (callWeightedVol * contractMultiplier * callMid) : 0.0);
@@ -1126,28 +1319,28 @@ namespace VelocityHub
 				vannaPutSum += putVannaBase * spotPrice * 0.01 * contractMultiplier;
 			}
 			int populatedStrikes = 0;
-			foreach (var (callSym, putSym) in _subscribedStrikePairs)
+			foreach (var (callSym, putSym) in chain.StrikePairs)
 			{
-				if (_rtdClient.Values.ContainsKey(callSym + ":VOLUME") || _rtdClient.Values.ContainsKey(callSym + ":BID") ||
-					_rtdClient.Values.ContainsKey(putSym + ":VOLUME") || _rtdClient.Values.ContainsKey(putSym + ":BID"))
+				if (rtd.Values.ContainsKey(callSym + ":VOLUME") || rtd.Values.ContainsKey(callSym + ":BID") ||
+					rtd.Values.ContainsKey(putSym + ":VOLUME") || rtd.Values.ContainsKey(putSym + ":BID"))
 				{
 					populatedStrikes++;
 				}
 			}
 
-			bool isWarmupReady = (populatedStrikes >= (int)(_subscribedStrikePairs.Count * 0.70)) ||
-				(_chainSubscribedTimeUtc != DateTime.MinValue && (DateTime.UtcNow - _chainSubscribedTimeUtc).TotalSeconds >= 3.0);
+			bool isWarmupReady = (populatedStrikes >= (int)(chain.StrikePairs.Count * 0.70)) ||
+				(chain.ChainSubscribedUtc != DateTime.MinValue && (DateTime.UtcNow - chain.ChainSubscribedUtc).TotalSeconds >= 3.0);
 
 			if (!isWarmupReady)
 			{
 				return;
 			}
 
-			if (!_isChainBaselineEstablished)
+			if (!chain.IsBaselineEstablished)
 			{
 				lock (_dataLock)
 				{
-					_optionsSnapshotsQueue.Clear();
+					chain.Snapshots.Clear();
 					OptionsMetricSnapshot baselineSnapshot = new OptionsMetricSnapshot
 					{
 						TimestampUtc = DateTime.UtcNow,
@@ -1161,9 +1354,9 @@ namespace VelocityHub
 						DexEma = 0.0,
 						VannaEma = 0.0
 					};
-					_optionsSnapshotsQueue.Enqueue(baselineSnapshot);
-					_latestOptionsSnapshot = baselineSnapshot;
-					_isChainBaselineEstablished = true;
+					chain.Snapshots.Enqueue(baselineSnapshot);
+					chain.Latest = baselineSnapshot;
+					chain.IsBaselineEstablished = true;
 				}
 				return;
 			}
@@ -1174,9 +1367,9 @@ namespace VelocityHub
 				DateTime dexCutoff = utcNow.AddSeconds(-DexIntervalSeconds);
 				DateTime vannaCutoff = utcNow.AddSeconds(-VannaIntervalSeconds);
 
-				OptionsMetricSnapshot kineticRef = ((_optionsSnapshotsQueue.Count > 0) ? _optionsSnapshotsQueue.OrderBy(s => Math.Abs((s.TimestampUtc - kineticCutoff).TotalMilliseconds)).First() : null);
-				OptionsMetricSnapshot dexRef = ((_optionsSnapshotsQueue.Count > 0) ? _optionsSnapshotsQueue.OrderBy(s => Math.Abs((s.TimestampUtc - dexCutoff).TotalMilliseconds)).First() : null);
-				OptionsMetricSnapshot vannaRef = ((_optionsSnapshotsQueue.Count > 0) ? _optionsSnapshotsQueue.OrderBy(s => Math.Abs((s.TimestampUtc - vannaCutoff).TotalMilliseconds)).First() : null);
+				OptionsMetricSnapshot kineticRef = NearestSnapshot(chain.Snapshots, kineticCutoff);
+				OptionsMetricSnapshot dexRef = NearestSnapshot(chain.Snapshots, dexCutoff);
+				OptionsMetricSnapshot vannaRef = NearestSnapshot(chain.Snapshots, vannaCutoff);
 
 				double currentKinetic = kineticCallSum + kineticPutSum;
 				double currentDex = dexCallSum + dexPutSum;
@@ -1196,7 +1389,7 @@ namespace VelocityHub
 					VannaCall = vannaCallSum,
 					VannaPut = vannaPutSum
 				};
-				OptionsMetricSnapshot previousSnapshot = ((_optionsSnapshotsQueue.Count > 0) ? _optionsSnapshotsQueue.Last() : null);
+				OptionsMetricSnapshot previousSnapshot = ((chain.Snapshots.Count > 0) ? chain.Snapshots.Last() : null);
 				if (previousSnapshot != null)
 				{
 					currentSnapshot.KineticEma = 0.1 * kineticTotal + 0.9 * previousSnapshot.KineticEma;
@@ -1209,10 +1402,111 @@ namespace VelocityHub
 					currentSnapshot.DexEma = dexTotal;
 					currentSnapshot.VannaEma = vannaTotal;
 				}
-				_optionsSnapshotsQueue.Enqueue(currentSnapshot);
-				_latestOptionsSnapshot = currentSnapshot;
-				EvaluateAlertsFromTimer(utcNow);
+				chain.Snapshots.Enqueue(currentSnapshot);
+				chain.Latest = currentSnapshot;
 			}
+		}
+
+		// SPEC-024: requiere lock (_dataLock) en el llamador. Purga la cola de la cadena y calcula ratios por métrica.
+		private AssetMetricsView ComputeAssetMetrics(AssetChain chain, DateTime utcNow)
+		{
+			DateTime kineticCutoff = utcNow.AddSeconds(-KineticIntervalSeconds);
+			DateTime dexCutoff = utcNow.AddSeconds(-DexIntervalSeconds);
+			DateTime vannaCutoff = utcNow.AddSeconds(-VannaIntervalSeconds);
+			DateTime oldestOptionCutoff = kineticCutoff;
+			if (dexCutoff < oldestOptionCutoff)
+			{
+				oldestOptionCutoff = dexCutoff;
+			}
+			if (vannaCutoff < oldestOptionCutoff)
+			{
+				oldestOptionCutoff = vannaCutoff;
+			}
+			while (chain.Snapshots.Count > 0 && chain.Snapshots.Peek().TimestampUtc < oldestOptionCutoff)
+			{
+				chain.Snapshots.Dequeue();
+			}
+			double kineticCallDelta = 0.0;
+			double kineticPutDelta = 0.0;
+			double dexCallDelta = 0.0;
+			double dexPutDelta = 0.0;
+			double vannaCallDelta = 0.0;
+			double vannaPutDelta = 0.0;
+			OptionsMetricSnapshot latestSnapshot = ((chain.Snapshots.Count > 0) ? chain.Snapshots.Last() : null);
+			if (latestSnapshot != null && chain.IsBaselineEstablished)
+			{
+				OptionsMetricSnapshot kineticRef = NearestSnapshot(chain.Snapshots, kineticCutoff);
+				OptionsMetricSnapshot dexRef = NearestSnapshot(chain.Snapshots, dexCutoff);
+				OptionsMetricSnapshot vannaRef = NearestSnapshot(chain.Snapshots, vannaCutoff);
+				if (kineticRef != null)
+				{
+					kineticCallDelta = Math.Max(0.0, latestSnapshot.KineticCall - kineticRef.KineticCall);
+					kineticPutDelta = Math.Max(0.0, latestSnapshot.KineticPut - kineticRef.KineticPut);
+				}
+				if (dexRef != null)
+				{
+					dexCallDelta = Math.Max(0.0, latestSnapshot.DexCall - dexRef.DexCall);
+					dexPutDelta = Math.Max(0.0, latestSnapshot.DexPut - dexRef.DexPut);
+				}
+				if (vannaRef != null)
+				{
+					vannaCallDelta = Math.Max(0.0, latestSnapshot.VannaCall - vannaRef.VannaCall);
+					vannaPutDelta = Math.Max(0.0, latestSnapshot.VannaPut - vannaRef.VannaPut);
+				}
+			}
+			OptionsMetricSnapshot latest = chain.Latest;
+			bool hasKineticData = latest.KineticCall != 0.0 || latest.KineticPut != 0.0;
+			bool hasDexData = latest.DexCall != 0.0 || latest.DexPut != 0.0;
+			bool hasVannaData = latest.VannaCall != 0.0 || latest.VannaPut != 0.0;
+			(string, Color, float) kineticCell = FormatOptionMetricCell(kineticCallDelta, kineticPutDelta, hasKineticData, latest.KineticEma);
+			(string, Color, float) dexCell = FormatOptionMetricCell(dexCallDelta, dexPutDelta, hasDexData, latest.DexEma);
+			(string, Color, float) vannaCell = FormatOptionMetricCell(vannaCallDelta, vannaPutDelta, hasVannaData, latest.VannaEma);
+			return new AssetMetricsView
+			{
+				Name = chain.Name,
+				HasChain = true,
+				HasAnyData = hasKineticData || hasDexData || hasVannaData,
+				KineticRatio = kineticCell.Item3,
+				DexRatio = dexCell.Item3,
+				VannaRatio = vannaCell.Item3,
+				KineticFlow = (kineticCallDelta + kineticPutDelta) > 0.0,
+				DexFlow = (dexCallDelta + dexPutDelta) > 0.0,
+				VannaFlow = (vannaCallDelta + vannaPutDelta) > 0.0,
+				KineticSpike = kineticCell.Item1.EndsWith("⚡", StringComparison.Ordinal),
+				DexSpike = dexCell.Item1.EndsWith("⚡", StringComparison.Ordinal),
+				VannaSpike = vannaCell.Item1.EndsWith("⚡", StringComparison.Ordinal)
+			};
+		}
+
+		// SPEC-024: % de confluencia general = participación media del bando dominante entre todas las métricas con flujo.
+		private float ComputeGeneralConfluence(List<AssetMetricsView> views, out bool isCalls, out bool hasData)
+		{
+			List<float> ratios = new List<float>();
+			foreach (AssetMetricsView view in views)
+			{
+				if (view.KineticFlow)
+				{
+					ratios.Add(view.KineticRatio);
+				}
+				if (view.DexFlow)
+				{
+					ratios.Add(view.DexRatio);
+				}
+				if (view.VannaFlow)
+				{
+					ratios.Add(view.VannaRatio);
+				}
+			}
+			if (ratios.Count == 0)
+			{
+				isCalls = true;
+				hasData = false;
+				return 0f;
+			}
+			float average = ratios.Average();
+			isCalls = average >= 0.5f;
+			hasData = true;
+			return isCalls ? average : (1f - average);
 		}
 
 		private (string text, Color color, float callRatio) FormatOptionMetricCell(double callFlow, double putFlow, bool hasData, double emaBaseline)
@@ -1334,9 +1628,9 @@ namespace VelocityHub
 			});
 		}
 
-		private (bool isBullish, bool isBearish) EvaluateOptionsConfluenceWithHysteresis(float kineticRatio, float dexRatio, float vannaRatio, bool hasOptionsData)
+		private (bool isBullish, bool isBearish) EvaluateOptionsConfluenceWithHysteresis(IReadOnlyList<float> ratios, bool hasOptionsData)
 		{
-			if (!hasOptionsData)
+			if (!hasOptionsData || ratios == null || ratios.Count == 0)
 			{
 				_isBullishConfluenceRetained = false;
 				_isBearishConfluenceRetained = false;
@@ -1348,8 +1642,8 @@ namespace VelocityHub
 			float entryBearish = 1f - entryBullish;
 			float exitBearish = 1f - exitBullish;
 
-			bool meetsBullishEntry = kineticRatio >= entryBullish && dexRatio >= entryBullish && vannaRatio >= entryBullish;
-			bool meetsBullishRetention = kineticRatio >= exitBullish && dexRatio >= exitBullish && vannaRatio >= exitBullish;
+			bool meetsBullishEntry = ratios.All(ratio => ratio >= entryBullish);
+			bool meetsBullishRetention = ratios.All(ratio => ratio >= exitBullish);
 
 			if (_isBullishConfluenceRetained)
 			{
@@ -1360,8 +1654,8 @@ namespace VelocityHub
 				_isBullishConfluenceRetained = meetsBullishEntry;
 			}
 
-			bool meetsBearishEntry = kineticRatio <= entryBearish && dexRatio <= entryBearish && vannaRatio <= entryBearish;
-			bool meetsBearishRetention = kineticRatio <= exitBearish && dexRatio <= exitBearish && vannaRatio <= exitBearish;
+			bool meetsBearishEntry = ratios.All(ratio => ratio <= entryBearish);
+			bool meetsBearishRetention = ratios.All(ratio => ratio <= exitBearish);
 
 			if (_isBearishConfluenceRetained)
 			{
@@ -1380,7 +1674,7 @@ namespace VelocityHub
 			return (_isBullishConfluenceRetained, _isBearishConfluenceRetained);
 		}
 
-		private void CheckAlerts(double vol1Sum, double vol2Sum, double deltaSum, float kineticRatio, float dexRatio, float vannaRatio, bool hasOptionsData, DateTime utcNow)
+		private void CheckAlerts(double vol1Sum, double vol2Sum, double deltaSum, IReadOnlyList<float> ratios, bool hasOptionsData, DateTime utcNow)
 		{
 			int cooldown = Math.Max(1, AlertCooldownSeconds);
 
@@ -1433,7 +1727,7 @@ namespace VelocityHub
 			// Alerta Confluencia
 			if (EnableConfluenceAlert && hasOptionsData)
 			{
-				(bool isBullishOptions, bool isBearishOptions) = EvaluateOptionsConfluenceWithHysteresis(kineticRatio, dexRatio, vannaRatio, hasOptionsData);
+				(bool isBullishOptions, bool isBearishOptions) = EvaluateOptionsConfluenceWithHysteresis(ratios, hasOptionsData);
 
 				bool isBullishSignal = isBullishOptions && deltaSum >= (double)ConfluenceMinDelta;
 				bool isBearishSignal = isBearishOptions && deltaSum <= (double)(-ConfluenceMinDelta);
@@ -1505,48 +1799,27 @@ namespace VelocityHub
 				}
 			}
 
-			float kineticRatio = 0.5f;
-			float dexRatio = 0.5f;
-			float vannaRatio = 0.5f;
+			// SPEC-024: la confluencia exige alineación de las 3 métricas de cada activo con datos.
+			List<float> confluenceRatios = new List<float>();
 			bool hasOptionsData = false;
-
-			if (_isChainBaselineEstablished && _optionsSnapshotsQueue.Count > 0)
+			foreach (AssetChain chain in _chains)
 			{
-				DateTime kineticCutoff = utcNow.AddSeconds(-KineticIntervalSeconds);
-				DateTime dexCutoff = utcNow.AddSeconds(-DexIntervalSeconds);
-				DateTime vannaCutoff = utcNow.AddSeconds(-VannaIntervalSeconds);
-
-				List<OptionsMetricSnapshot> snapshots = _optionsSnapshotsQueue.ToList();
-				OptionsMetricSnapshot latest = snapshots.LastOrDefault();
-				OptionsMetricSnapshot kRef = snapshots.OrderBy(s => Math.Abs((s.TimestampUtc - kineticCutoff).TotalMilliseconds)).FirstOrDefault();
-				OptionsMetricSnapshot dRef = snapshots.OrderBy(s => Math.Abs((s.TimestampUtc - dexCutoff).TotalMilliseconds)).FirstOrDefault();
-				OptionsMetricSnapshot vRef = snapshots.OrderBy(s => Math.Abs((s.TimestampUtc - vannaCutoff).TotalMilliseconds)).FirstOrDefault();
-
-				if (latest != null)
+				if (!chain.IsBaselineEstablished)
 				{
-					hasOptionsData = latest.KineticCall != 0.0 || latest.KineticPut != 0.0 || latest.DexCall != 0.0 || latest.DexPut != 0.0 || latest.VannaCall != 0.0 || latest.VannaPut != 0.0;
-					if (kRef != null)
-					{
-						double c = Math.Max(0.0, latest.KineticCall - kRef.KineticCall);
-						double p = Math.Max(0.0, latest.KineticPut - kRef.KineticPut);
-						if (c + p > 0.0) kineticRatio = (float)(c / (c + p));
-					}
-					if (dRef != null)
-					{
-						double c = Math.Max(0.0, latest.DexCall - dRef.DexCall);
-						double p = Math.Max(0.0, latest.DexPut - dRef.DexPut);
-						if (c + p > 0.0) dexRatio = (float)(c / (c + p));
-					}
-					if (vRef != null)
-					{
-						double c = Math.Max(0.0, latest.VannaCall - vRef.VannaCall);
-						double p = Math.Max(0.0, latest.VannaPut - vRef.VannaPut);
-						if (c + p > 0.0) vannaRatio = (float)(c / (c + p));
-					}
+					continue;
 				}
+				AssetMetricsView view = ComputeAssetMetrics(chain, utcNow);
+				if (!view.HasAnyData)
+				{
+					continue;
+				}
+				hasOptionsData = true;
+				confluenceRatios.Add(view.KineticRatio);
+				confluenceRatios.Add(view.DexRatio);
+				confluenceRatios.Add(view.VannaRatio);
 			}
 
-			CheckAlerts(vol1Sum, vol2Sum, deltaSum, kineticRatio, dexRatio, vannaRatio, hasOptionsData, utcNow);
+			CheckAlerts(vol1Sum, vol2Sum, deltaSum, confluenceRatios, hasOptionsData, utcNow);
 		}
 
 		// -------------------------------------------------------------------------
@@ -1733,15 +2006,9 @@ namespace VelocityHub
 			{
 				oldestTickCutoff = vel2Cutoff;
 			}
-			DateTime kineticCutoff = utcNow.AddSeconds(-KineticIntervalSeconds);
-			DateTime dexCutoff = utcNow.AddSeconds(-DexIntervalSeconds);
-			DateTime vannaCutoff = utcNow.AddSeconds(-VannaIntervalSeconds);
-			double kineticCallDelta = 0.0;
-			double kineticPutDelta = 0.0;
-			double dexCallDelta = 0.0;
-			double dexPutDelta = 0.0;
-			double vannaCallDelta = 0.0;
-			double vannaPutDelta = 0.0;
+			List<string> assetNames = ShowOptionsRow ? GetConfiguredAssetNames() : new List<string>();
+			List<AssetMetricsView> views = new List<AssetMetricsView>();
+			bool anyBaselineEstablished = false;
 			lock (_dataLock)
 			{
 				while (_tapeTicksQueue.Count > 0 && _tapeTicksQueue.Peek().Item1 < oldestTickCutoff)
@@ -1763,57 +2030,47 @@ namespace VelocityHub
 						vol2Sum += tick.Item2;
 					}
 				}
-				DateTime oldestOptionCutoff = kineticCutoff;
-				if (dexCutoff < oldestOptionCutoff)
+				foreach (string assetName in assetNames)
 				{
-					oldestOptionCutoff = dexCutoff;
+					AssetChain assetChain = FindChain(assetName);
+					views.Add((assetChain != null) ? ComputeAssetMetrics(assetChain, utcNow) : new AssetMetricsView { Name = assetName });
 				}
-				if (vannaCutoff < oldestOptionCutoff)
+				foreach (AssetChain assetChain in _chains)
 				{
-					oldestOptionCutoff = vannaCutoff;
-				}
-				while (_optionsSnapshotsQueue.Count > 0 && _optionsSnapshotsQueue.Peek().TimestampUtc < oldestOptionCutoff)
-				{
-					_optionsSnapshotsQueue.Dequeue();
-				}
-				List<OptionsMetricSnapshot> snapshots = _optionsSnapshotsQueue.ToList();
-				OptionsMetricSnapshot latestSnapshot = snapshots.LastOrDefault();
-				OptionsMetricSnapshot kineticRef = ((snapshots.Count > 0) ? snapshots.OrderBy((OptionsMetricSnapshot s) => Math.Abs((s.TimestampUtc - kineticCutoff).TotalMilliseconds)).First() : null);
-				OptionsMetricSnapshot dexRef = ((snapshots.Count > 0) ? snapshots.OrderBy((OptionsMetricSnapshot s) => Math.Abs((s.TimestampUtc - dexCutoff).TotalMilliseconds)).First() : null);
-				OptionsMetricSnapshot vannaRef = ((snapshots.Count > 0) ? snapshots.OrderBy((OptionsMetricSnapshot s) => Math.Abs((s.TimestampUtc - vannaCutoff).TotalMilliseconds)).First() : null);
-				if (latestSnapshot != null && _isChainBaselineEstablished)
-				{
-					if (kineticRef != null)
+					if (assetChain.IsBaselineEstablished)
 					{
-						kineticCallDelta = Math.Max(0.0, latestSnapshot.KineticCall - kineticRef.KineticCall);
-						kineticPutDelta = Math.Max(0.0, latestSnapshot.KineticPut - kineticRef.KineticPut);
-					}
-					if (dexRef != null)
-					{
-						dexCallDelta = Math.Max(0.0, latestSnapshot.DexCall - dexRef.DexCall);
-						dexPutDelta = Math.Max(0.0, latestSnapshot.DexPut - dexRef.DexPut);
-					}
-					if (vannaRef != null)
-					{
-						vannaCallDelta = Math.Max(0.0, latestSnapshot.VannaCall - vannaRef.VannaCall);
-						vannaPutDelta = Math.Max(0.0, latestSnapshot.VannaPut - vannaRef.VannaPut);
+						anyBaselineEstablished = true;
 					}
 				}
 			}
-			bool hasKineticData = _latestOptionsSnapshot.KineticCall != 0.0 || _latestOptionsSnapshot.KineticPut != 0.0;
-			bool hasDexData = _latestOptionsSnapshot.DexCall != 0.0 || _latestOptionsSnapshot.DexPut != 0.0;
-			bool hasVannaData = _latestOptionsSnapshot.VannaCall != 0.0 || _latestOptionsSnapshot.VannaPut != 0.0;
-			(string, Color, float) kineticCell = FormatOptionMetricCell(kineticCallDelta, kineticPutDelta, hasKineticData, _latestOptionsSnapshot.KineticEma);
-			(string, Color, float) dexCell = FormatOptionMetricCell(dexCallDelta, dexPutDelta, hasDexData, _latestOptionsSnapshot.DexEma);
-			(string, Color, float) vannaCell = FormatOptionMetricCell(vannaCallDelta, vannaPutDelta, hasVannaData, _latestOptionsSnapshot.VannaEma);
-			(bool isBullishOptionsConfluence, bool isBearishOptionsConfluence) = EvaluateOptionsConfluenceWithHysteresis(kineticCell.Item3, dexCell.Item3, vannaCell.Item3, hasKineticData);
-			CheckAlerts(vol1Sum, vol2Sum, deltaSum, kineticCell.Item3, dexCell.Item3, vannaCell.Item3, hasKineticData, utcNow);
+
+			// SPEC-024: ratios de las 3 métricas de cada activo con datos alimentan la confluencia y las alertas.
+			List<float> confluenceRatios = new List<float>();
+			bool hasOptionsData = false;
+			foreach (AssetMetricsView view in views)
+			{
+				if (!view.HasAnyData)
+				{
+					continue;
+				}
+				hasOptionsData = true;
+				confluenceRatios.Add(view.KineticRatio);
+				confluenceRatios.Add(view.DexRatio);
+				confluenceRatios.Add(view.VannaRatio);
+			}
+			(bool isBullishOptionsConfluence, bool isBearishOptionsConfluence) = EvaluateOptionsConfluenceWithHysteresis(confluenceRatios, hasOptionsData);
+			CheckAlerts(vol1Sum, vol2Sum, deltaSum, confluenceRatios, hasOptionsData, utcNow);
+			float generalConfluence = ComputeGeneralConfluence(views, out bool generalIsCalls, out bool hasGeneralConfluence);
+
 			float scale = (float)HudScale;
 			float hudWidth = (float)HudWidth * scale;
-			float baseHudHeight = (ShowOptionsRow ? ((float)HudHeight * scale) : ((float)HudHeight / 2f * scale));
+			float tapeHeight = (float)HudHeight / 2f * scale;
+			float matrixHeaderHeight = ShowOptionsRow ? (MatrixHeaderBaseHeight * scale) : 0f;
+			float matrixRowHeight = MatrixRowBaseHeight * scale;
+			float baseHudHeight = ComputeBaseHudHeight(scale, assetNames.Count);
 			float footerHeight = 28f * scale;
 			float hudHeight = baseHudHeight + footerHeight;
-			float rowHeight = (ShowOptionsRow ? (baseHudHeight / 2f) : baseHudHeight);
+			float rowHeight = tapeHeight;
 			float hudX;
 			float hudY;
 			if (isFloating)
@@ -1889,18 +2146,43 @@ namespace VelocityHub
 				}
 			}
 			float colWidth = hudWidth / 3f;
+			float matrixTop = hudY + tapeHeight;
+			float nameColWidth = hudWidth * 0.20f;
+			float metricColWidth = (hudWidth - nameColWidth) / 3f;
 			using (Pen separatorPen = new Pen(Color.FromArgb((int)(30.599998f * ((float)HudOpacity / 100f)), SeparatorColor), 1f))
 			{
 				for (int colIdx = 1; colIdx <= 2; colIdx++)
 				{
-					g.DrawLine(separatorPen, hudX + (float)colIdx * colWidth, hudY + 15f * scale, hudX + (float)colIdx * colWidth, hudY + baseHudHeight - 5f * scale);
+					g.DrawLine(separatorPen, hudX + (float)colIdx * colWidth, hudY + 15f * scale, hudX + (float)colIdx * colWidth, hudY + tapeHeight - 5f * scale);
 				}
 				if (ShowOptionsRow)
 				{
-					g.DrawLine(separatorPen, hudX + 15f * scale, hudY + rowHeight, hudX + hudWidth - 15f * scale, hudY + rowHeight);
+					g.DrawLine(separatorPen, hudX + 15f * scale, matrixTop, hudX + hudWidth - 15f * scale, matrixTop);
+					for (int metricIdx = 0; metricIdx < 3; metricIdx++)
+					{
+						float sepX = hudX + nameColWidth + (float)metricIdx * metricColWidth;
+						g.DrawLine(separatorPen, sepX, matrixTop + 4f * scale, sepX, hudY + baseHudHeight - 3f * scale);
+					}
+					for (int rowIdx = 0; rowIdx < assetNames.Count; rowIdx++)
+					{
+						float lineY = matrixTop + matrixHeaderHeight + (float)rowIdx * matrixRowHeight;
+						g.DrawLine(separatorPen, hudX + 15f * scale, lineY, hudX + hudWidth - 15f * scale, lineY);
+					}
+					g.DrawLine(separatorPen, hudX + hudWidth * 0.5f, hudY + baseHudHeight + 4f * scale, hudX + hudWidth * 0.5f, hudY + hudHeight - 6f * scale);
 				}
 				g.DrawLine(separatorPen, hudX + 12f * scale, hudY + baseHudHeight, hudX + hudWidth - 12f * scale, hudY + baseHudHeight);
 			}
+
+			string chartSymbolName = GetActiveSymbol()?.Name;
+			if (string.IsNullOrEmpty(chartSymbolName))
+			{
+				chartSymbolName = _lastKnownSymbolName;
+			}
+			else
+			{
+				_lastKnownSymbolName = chartSymbolName;
+			}
+
 			float heightRatio = rowHeight / (75f * scale);
 			using (Font labelFont = new Font("Segoe UI", Math.Max(5f, 10f * scale * heightRatio), FontStyle.Regular))
 			{
@@ -1950,61 +2232,76 @@ namespace VelocityHub
 				}
 				if (ShowOptionsRow)
 				{
-					float row2Y = hudY + rowHeight;
-
-					void DrawOptionRatio(float ratio, bool hasData, float colRightX)
+					// SPEC-024: matriz multiactivo (encabezado + 1 fila por activo, solo porcentaje coloreado).
+					using Font nameFont = new Font("Segoe UI", Math.Max(6f, 11f * scale), FontStyle.Bold);
+					using Font pctFont = new Font("Segoe UI", Math.Max(6f, 12f * scale), FontStyle.Bold);
+					using StringFormat centerFormat = new StringFormat
 					{
-						if (!hasData)
+						Alignment = StringAlignment.Center,
+						LineAlignment = StringAlignment.Center,
+						Trimming = StringTrimming.EllipsisCharacter,
+						FormatFlags = StringFormatFlags.NoWrap
+					};
+					using SolidBrush nameBrush = new SolidBrush(Color.FromArgb(alpha, TimeColor));
+
+					void DrawMetricHeader(string metricLabel, int seconds, int metricIdx)
+					{
+						float cellX = hudX + nameColWidth + (float)metricIdx * metricColWidth;
+						string timeText = $"{seconds}s";
+						float metricLabelW = g.MeasureString(metricLabel, labelFont).Width;
+						float timeW = g.MeasureString(timeText, timeFont).Width;
+						float totalW = metricLabelW + 2f * scale + timeW;
+						float startX = cellX + Math.Max(2f * scale, (metricColWidth - totalW) / 2f);
+						float textY = matrixTop + Math.Max(0f, (matrixHeaderHeight - (float)labelFont.Height) / 2f);
+						g.DrawString(metricLabel, labelFont, labelBrush, startX, textY);
+						g.DrawString(timeText, timeFont, timeBrush, startX + metricLabelW + 2f * scale, textY);
+					}
+
+					void DrawPctCell(bool hasFlow, float ratio, bool isSpike, int metricIdx, float cellY)
+					{
+						string pctText;
+						Color pctColor;
+						if (!hasFlow)
 						{
-							return;
+							pctText = "--";
+							pctColor = Color.DarkGray;
 						}
-						string ratioText;
-						Color ratioColor;
-						if (ratio >= 0.5f)
+						else if (ratio >= 0.5f)
 						{
 							int pct = (int)Math.Round(ratio * 100f);
-							ratioText = $"{pct}%";
-							ratioColor = (pct == 50) ? Color.DarkGray : AskColor;
+							pctText = $"{pct}%";
+							pctColor = (pct == 50) ? Color.DarkGray : AskColor;
 						}
 						else
 						{
 							int pct = (int)Math.Round((1f - ratio) * 100f);
-							ratioText = $"{pct}%";
-							ratioColor = BidColor;
+							pctText = $"{pct}%";
+							pctColor = BidColor;
 						}
-						SizeF ratioSize = g.MeasureString(ratioText, timeFont);
-						float rX = colRightX - cellPaddingX - ratioSize.Width;
-						using (SolidBrush ratioBrush = new SolidBrush(Color.FromArgb(alpha, ratioColor)))
+						if (hasFlow && isSpike)
 						{
-							g.DrawString(ratioText, timeFont, ratioBrush, rX, row2Y + labelOffsetY);
+							pctText += "⚡";
+						}
+						RectangleF cellRect = new RectangleF(hudX + nameColWidth + (float)metricIdx * metricColWidth, cellY, metricColWidth, matrixRowHeight);
+						using (SolidBrush pctBrush = new SolidBrush(Color.FromArgb(alpha, pctColor)))
+						{
+							g.DrawString(pctText, pctFont, pctBrush, cellRect, centerFormat);
 						}
 					}
 
-					float optCol1X = hudX + cellPaddingX;
-					g.DrawString("KINETIC /", labelFont, labelBrush, optCol1X, row2Y + labelOffsetY);
-					float kineticLabelW = g.MeasureString("KINETIC /", labelFont).Width + 2f * scale;
-					g.DrawString($"{KineticIntervalSeconds}s", timeFont, timeBrush, optCol1X + kineticLabelW, row2Y + labelOffsetY);
-					DrawOptionRatio(kineticCell.Item3, hasKineticData, hudX + colWidth);
-					using (SolidBrush kineticBrush = new SolidBrush(Color.FromArgb(alpha, kineticCell.Item2)))
+					g.DrawString(chartSymbolName ?? "", nameFont, nameBrush, new RectangleF(hudX, matrixTop, nameColWidth, matrixHeaderHeight), centerFormat);
+					DrawMetricHeader("KINETIC /", KineticIntervalSeconds, 0);
+					DrawMetricHeader("DEX /", DexIntervalSeconds, 1);
+					DrawMetricHeader("VANNA /", VannaIntervalSeconds, 2);
+					for (int rowIdx = 0; rowIdx < assetNames.Count; rowIdx++)
 					{
-						DrawAutoFitText(g, kineticCell.Item1, valueFont, kineticBrush, optCol1X - 2f * scale, row2Y + valueOffsetY, maxValueWidth, scale);
+						float cellY = matrixTop + matrixHeaderHeight + (float)rowIdx * matrixRowHeight;
+						g.DrawString(assetNames[rowIdx], nameFont, nameBrush, new RectangleF(hudX, cellY, nameColWidth, matrixRowHeight), centerFormat);
+						AssetMetricsView view = views[rowIdx];
+						DrawPctCell(view.KineticFlow, view.KineticRatio, view.KineticSpike, 0, cellY);
+						DrawPctCell(view.DexFlow, view.DexRatio, view.DexSpike, 1, cellY);
+						DrawPctCell(view.VannaFlow, view.VannaRatio, view.VannaSpike, 2, cellY);
 					}
-					float optCol2X = hudX + colWidth + cellPaddingX;
-					g.DrawString("DEX /", labelFont, labelBrush, optCol2X, row2Y + labelOffsetY);
-					float dexLabelW = g.MeasureString("DEX /", labelFont).Width + 2f * scale;
-					g.DrawString($"{DexIntervalSeconds}s", timeFont, timeBrush, optCol2X + dexLabelW, row2Y + labelOffsetY);
-					DrawOptionRatio(dexCell.Item3, hasDexData, hudX + 2f * colWidth);
-					using (SolidBrush dexBrush = new SolidBrush(Color.FromArgb(alpha, dexCell.Item2)))
-					{
-						DrawAutoFitText(g, dexCell.Item1, valueFont, dexBrush, optCol2X - 2f * scale, row2Y + valueOffsetY, maxValueWidth, scale);
-					}
-					float optCol3X = hudX + 2f * colWidth + cellPaddingX;
-					g.DrawString("VANNA /", labelFont, labelBrush, optCol3X, row2Y + labelOffsetY);
-					float vannaLabelW = g.MeasureString("VANNA /", labelFont).Width + 2f * scale;
-					g.DrawString($"{VannaIntervalSeconds}s", timeFont, timeBrush, optCol3X + vannaLabelW, row2Y + labelOffsetY);
-					DrawOptionRatio(vannaCell.Item3, hasVannaData, hudX + hudWidth);
-					using SolidBrush vannaBrush = new SolidBrush(Color.FromArgb(alpha, vannaCell.Item2));
-					DrawAutoFitText(g, vannaCell.Item1, valueFont, vannaBrush, optCol3X - 2f * scale, row2Y + valueOffsetY, maxValueWidth, scale);
 				}
 			}
 			// Footer Status Bar
@@ -2013,19 +2310,6 @@ namespace VelocityHub
 			float footerFontSize = Math.Max(6f, 11f * scale);
 			using (Font footerFont = new Font("Segoe UI", footerFontSize, FontStyle.Regular))
 			{
-				string chartSymbolName = GetActiveSymbol()?.Name;
-				if (string.IsNullOrEmpty(chartSymbolName))
-				{
-					chartSymbolName = _lastKnownSymbolName;
-				}
-				else
-				{
-					_lastKnownSymbolName = chartSymbolName;
-				}
-				string optUnderlying = !string.IsNullOrEmpty(GexUnderlying) ? GexUnderlying : (_instrumentPreset?.Name ?? "SPY");
-				string atmText = _currentAtmStrike > 0.0 ? $"ATM {_currentAtmStrike:0.##}" : "ATM --";
-				string configText = ShowOptionsRow ? $"{chartSymbolName} → {optUnderlying} · {atmText}" : $"{chartSymbolName} · Tape Only";
-
 				bool isConnected = _rtdClient?.IsConnected ?? false;
 				int topicCount = _rtdClient?.TopicCount ?? 0;
 				double secSinceData = _rtdClient?.SecondsSinceLastData ?? -1.0;
@@ -2042,7 +2326,7 @@ namespace VelocityHub
 					statusText = "○ Reconnecting (2s)...";
 					statusColor = Color.FromArgb(255, 60, 60);
 				}
-				else if (topicCount == 0 || !_isChainBaselineEstablished)
+				else if (topicCount == 0 || !anyBaselineEstablished)
 				{
 					statusText = "● Syncing strikes...";
 					statusColor = Color.FromArgb(255, 165, 0);
@@ -2059,22 +2343,60 @@ namespace VelocityHub
 					statusColor = Color.FromArgb(0, 220, 120);
 				}
 
-				using (SolidBrush leftBrush = new SolidBrush(Color.FromArgb(alpha, 160, 165, 175)))
+				if (!ShowOptionsRow)
 				{
-					g.DrawString(configText, footerFont, leftBrush, hudX + 12f * scale, footerTextY);
-				}
-
-				bool isConfluenceFlashing = EnableHudAlertFlash && (utcNow - _lastConfluenceAlertUtc).TotalSeconds < 2.5;
-				if (isConfluenceFlashing)
-				{
-					string confluenceText = isBullishOptionsConfluence ? "⚡ CONFLUENCIA ALCISTA ⚡" : "⚡ CONFLUENCIA BAJISTA ⚡";
-					Color confluenceColor = isBullishOptionsConfluence ? Color.FromArgb(0, 255, 128) : Color.FromArgb(255, 60, 80);
-					using (Font confluenceFont = new Font("Segoe UI", footerFontSize, FontStyle.Bold))
-					using (SolidBrush centerBrush = new SolidBrush(Color.FromArgb(alpha, confluenceColor)))
+					using (SolidBrush leftBrush = new SolidBrush(Color.FromArgb(alpha, 160, 165, 175)))
 					{
-						SizeF centerSize = g.MeasureString(confluenceText, confluenceFont);
-						float centerX = hudX + (hudWidth - centerSize.Width) / 2f;
-						g.DrawString(confluenceText, confluenceFont, centerBrush, centerX, footerTextY);
+						g.DrawString($"{chartSymbolName} · Tape Only", footerFont, leftBrush, hudX + 12f * scale, footerTextY);
+					}
+				}
+				else
+				{
+					// SPEC-024: barra de progreso de % de confluencia general (pie izquierdo).
+					float barX = hudX + 12f * scale;
+					float barY = footerY + 4f * scale;
+					float barW = hudWidth * 0.5f - 18f * scale;
+					float barH = 19f * scale;
+					RectangleF barRect = new RectangleF(barX, barY, barW, barH);
+					int barRadius = (int)Math.Max(2f, 4f * scale);
+					using (GraphicsPath barPath = CreateRoundedRectPath(barRect, barRadius))
+					using (SolidBrush barBgBrush = new SolidBrush(Color.FromArgb((int)(70f * ((float)HudOpacity / 100f)), 90, 95, 105)))
+					{
+						g.FillPath(barBgBrush, barPath);
+					}
+					Color barColor = generalIsCalls ? AskColor : BidColor;
+					if (hasGeneralConfluence)
+					{
+						float fillW = barW * Math.Min(1f, Math.Max(0f, generalConfluence));
+						if (fillW >= 2f)
+						{
+							RectangleF fillRect = new RectangleF(barX, barY, fillW, barH);
+							using (GraphicsPath fillPath = CreateRoundedRectPath(fillRect, Math.Max(1, Math.Min(barRadius, (int)(fillW / 2f)))))
+							using (SolidBrush fillBrush = new SolidBrush(Color.FromArgb((int)(190f * ((float)HudOpacity / 100f)), barColor)))
+							{
+								g.FillPath(fillBrush, fillPath);
+							}
+						}
+					}
+					bool isConfluenceFlashing = EnableHudAlertFlash && (utcNow - _lastConfluenceAlertUtc).TotalSeconds < 2.5;
+					string barText;
+					if (isConfluenceFlashing)
+					{
+						barText = isBullishOptionsConfluence ? "⚡ CONFLUENCIA ALCISTA ⚡" : "⚡ CONFLUENCIA BAJISTA ⚡";
+					}
+					else if (hasGeneralConfluence)
+					{
+						barText = $"{(int)Math.Round(generalConfluence * 100f)}% {(generalIsCalls ? "CALLS" : "PUTS")}";
+					}
+					else
+					{
+						barText = "CONFLUENCIA --";
+					}
+					using (Font barFont = new Font("Segoe UI", Math.Max(6f, 9f * scale), FontStyle.Bold))
+					using (SolidBrush barTextBrush = new SolidBrush(Color.FromArgb(alpha, Color.White)))
+					using (StringFormat barFormat = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap })
+					{
+						g.DrawString(barText, barFont, barTextBrush, barRect, barFormat);
 					}
 				}
 

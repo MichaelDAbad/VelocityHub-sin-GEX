@@ -107,6 +107,13 @@ Definido en [`InstrumentPreset.cs`](../InstrumentPreset.cs) con 19 configuracion
 - [`IRTDUpdateEvent.cs`](../IRTDUpdateEvent.cs) y [`RtdUpdateSink.cs`](../RtdUpdateSink.cs): Interfaz COM `IDispatch` (`Guid("A43788C1-D91B-11D3-8F39-00C04F3651B8")`) con `UpdateNotify()` (`DispId 10`), `HeartbeatInterval` (`DispId 11`, respaldado por `_heartbeatInterval = 200`) y `Disconnect()` (`DispId 12`, que despacha `OnDisconnectAction` hacia `HandleDisconnect` para reconexión automática resiliente).
 - [`OptionSymbolBuilder.cs`](../OptionSymbolBuilder.cs): Motor estático de expiraciones y símbolos con tabla `MonthCodes` (`1=F .. 12=Z`), detector de fin de mes hábil `IsLastBusinessDayOfMonth(DateTime date)`, detectores de vencimiento mensual `IsMonthly` / `IsVixMonthly` y constructores de prefijos CME (`ComputeEsPrefix`, `ComputeNqPrefix`, `ComputeYmPrefix`).
 
+### 2.5 Cadena por Activo (`AssetChain`) y Matriz Multiactivo (SPEC-024)
+Clase interna `AssetChain` (una por activo configurado; lista `_chains` protegida por `lock (_dataLock)`): `Name`, `Preset` (`InstrumentPreset`), `RtdUnderlying`, `CurrentAtmStrike`, `IsChainSubscribed`, `IsBaselineEstablished`, `ChainSubscribedUtc`, `StrikePairs` (31 pares Call/Put), `Snapshots` (`Queue<OptionsMetricSnapshot>`) y `Latest`.
+- **Slots de activo**: `GexUnderlying` (default `"SPX"`), `GexUnderlying2` (`"QQQ"`), `GexUnderlying3` (`"SPY"`), `GexUnderlying4` (`""`). `GetConfiguredAssetNames()` ignora vacíos y duplicados (sin distinguir mayúsculas) y usa `"SPX"` si todos están vacíos.
+- **Sincronización**: `SyncChains()` crea la cadena de un slot nuevo y, para un slot eliminado, descarta la cadena y ejecuta `UnsubscribePrefix`; las llamadas RTD se hacen fuera del lock.
+- **Vista de métricas**: `ComputeAssetMetrics(chain, utcNow)` (bajo lock) purga la cola y devuelve `AssetMetricsView` (ratios Call de KINETIC/DEX/VANNA, flujo presente y pico `⚡` por métrica). Lo consumen `RenderHud` y `EvaluateAlertsFromTimer`.
+- **Carga RTD**: `31 × 2 × 5 = 310` tópicos por activo (`930` con 3 activos).
+
 ---
 
 ## 3. Fórmulas y Algoritmos Exactos
@@ -120,7 +127,7 @@ Dado `utcNow = DateTime.UtcNow`, se definen tres marcas de corte temporales y se
 - **Formateo numérico de cinta (`FormatVolumeNumber`)**: Si $|x| \ge 1000$, formatea como `(x / 1000.0).ToString("0.0") + "k"`; en caso contrario, `x.ToString("0")`.
 
 ### 3.2 Resolución de Precio Subyacente, ATM con Histéresis y Cadena 0DTE (`OnOptionsPollTimerElapsed`)
-Cada `500ms`:
+Cada `500ms` (**SPEC-024**: el ciclo se repite de forma independiente para cada activo configurado en `PollChain(AssetChain)`; ATM, cadena y colas son por activo):
 1. **Precio del subyacente ($S$)**: Se consulta en `TosRtdClient.Values` con prioridad `"{_rtdUnderlyingSymbol}:LAST"` $\to$ `":MARK"` $\to$ `":CLOSE"`. Si $S \le 0$, se aborta el ciclo.
 2. **Cálculo de ATM (`OptionSymbolBuilder.CalcATM`)**:
    $$\text{ATM}_{\text{raw}} = \text{Round}\left(\frac{S}{\text{StrikeInterval}}, \text{MidpointRounding.AwayFromZero}\right) \times \text{StrikeInterval}$$
@@ -187,8 +194,8 @@ El sistema de alertas opera de forma desacoplada y continua (evaluándose tanto 
   - Sea $T_{entry} = \text{ConfluenceThreshold} / 100.0$ (por defecto `0.80`).
   - Sea $T_{exit} = \min(\text{ConfluenceRetentionThreshold}, \text{ConfluenceThreshold} - 5) / 100.0$ (por defecto `0.70`).
   - Requiere datos reales de opciones (`hasOptionsData == true`).
-  - **Confluencia Alcista (`isBullishOptionsConfluence`)**: Se activa si las 3 métricas restantes (`KINETIC`, `DEX`, `VANNA`) superan simultáneamente $\text{callRatio} \ge T_{entry}$, y se retiene activa mientras ninguna caiga por debajo de $T_{exit}$.
-  - **Confluencia Bajista (`isBearishOptionsConfluence`)**: Se activa si las 3 métricas caen simultáneamente a $\text{callRatio} \le 1 - T_{entry}$, y se retiene activa mientras ninguna supere $1 - T_{exit}$.
+  - **Confluencia Alcista (`isBullishOptionsConfluence`)**: Se activa si las 3 métricas (`KINETIC`, `DEX`, `VANNA`) de **cada activo con datos** (N × 3 ratios, SPEC-024) superan simultáneamente $\text{callRatio} \ge T_{entry}$, y se retiene activa mientras ninguna caiga por debajo de $T_{exit}$.
+  - **Confluencia Bajista (`isBearishOptionsConfluence`)**: Se activa si todas esas métricas caen simultáneamente a $\text{callRatio} \le 1 - T_{entry}$, y se retiene activa mientras ninguna supere $1 - T_{exit}$.
   - **Disparo de Alerta**: Si `EnableConfluenceAlert` está activo, `(isBullishOptionsConfluence && deltaSum >= ConfluenceMinDelta)` o `(isBearishOptionsConfluence && deltaSum <= -ConfluenceMinDelta)`, y además `(!ConfluenceRequiresVolume || vol1Sum >= HudVelocityAlertThreshold1)`.
   - **Invalidación Inmediata por Cinta**: Si `deltaSum <= 0.0` durante confluencia alcista o `deltaSum >= 0.0` durante bajista, el fondo dinámico se apaga de inmediato.
 - **Destello Visual en HUD**: Si `EnableHudAlertFlash == true`, las celdas V1/V2 resaltan con `"VOL 🔔 /"` en tono dorado durante `2.0s`, y el pie del HUD muestra centrado `"⚡ CONFLUENCIA ALCISTA ⚡"` o `"⚡ CONFLUENCIA BAJISTA ⚡"` durante `2.5s` sin ocultar el estado de conexión de TOS en la esquina derecha.
@@ -243,7 +250,7 @@ Para evitar la pérdida de telemetría y el cierre involuntario del HUD flotante
 ### 5.1 Dimensionamiento y Posicionamiento (`RenderHud`)
 - **Escala**: `scale = (float)HudScale`.
 - **Ancho**: `hudWidth = HudWidth * scale`.
-- **Alto**: `baseHudHeight = ShowOptionsRow ? ((float)HudHeight * scale) : ((float)HudHeight / 2f * scale)`. Se añade la barra de pie de página (`footerHeight = 28f * scale`), resultando en `hudHeight = baseHudHeight + footerHeight`. Las métricas ocupan `rowHeight = baseHudHeight / (ShowOptionsRow ? 2f : 1f)` garantizando el 100% de espacio a los valores principales.
+- **Alto (SPEC-024)**: `baseHudHeight = ComputeBaseHudHeight(scale, N)` = `HudHeight / 2 * scale` (fila de cinta) y, si `ShowOptionsRow`, `+ (24 + 26 * N) * scale` (encabezado de matriz + una fila por activo configurado). Se añade la barra de pie de página (`footerHeight = 28f * scale`), resultando en `hudHeight = baseHudHeight + footerHeight`. `FloatingHudForm.UpdateSize` usa `ComputeFloatingClientHeight()` para crecer o encogerse con N.
 - **Coordenadas `(hudX, hudY)`**:
   - Si `isFloating == true`: `(0, 0)` relativo al área cliente de `FloatingHudForm` (cuyo alto `ClientSize.Height` incluye `footerHeight`).
   - Si tiene posición manual arrastrada (`_customHudX` / `_customHudY`): acotada dentro de los límites de `chartBounds` (`Math.Max(chartBounds.Left, Math.Min(..., chartBounds.Right - hudWidth))`).
@@ -259,15 +266,16 @@ Para evitar la pérdida de telemetría y el cierre involuntario del HUD flotante
    - 2 divisores verticales (`colWidth = hudWidth / 3f`) terminando en `hudY + baseHudHeight - 5f * scale`, 1 divisor horizontal central si `ShowOptionsRow == true`, y 1 divisor horizontal superior del footer en `hudY + baseHudHeight`.
 3. **Tipografía Adaptativa (`DrawAutoFitText`)**:
    - Fuentes `"Segoe UI"` escaladas proporcionalmente. Si el texto del valor supera el ancho de la celda (`maxValueWidth`), `DrawAutoFitText` reduce iterativamente el tamaño de fuente en pasos de `1f * scale` (hasta un mínimo de `8f * scale`), liberando cada `Font` intermedia con `font.Dispose()`.
-4. **Celdas de Datos (3 Columnas x 2 Filas — SPEC-023)**:
-   - Fila 1 (Cinta): `DELTA / {int}s`, `VOL / {int}s`, `VOL / {int2}s`.
-   - Fila 2 (Opciones 0DTE): `KINETIC / {int}s`, `DEX / {int}s`, `VANNA / {int}s`.
+4. **Celdas de Datos (Cinta 3 Columnas + Matriz Multiactivo — SPEC-023/SPEC-024)**:
+   - Fila de cinta: `DELTA / {int}s`, `VOL / {int}s`, `VOL / {int2}s` (3 columnas `hudWidth / 3f`).
+   - Encabezado de matriz (`24 * scale`): símbolo del gráfico (columna de nombre, `20 %` del ancho) y `KINETIC / {int}s`, `DEX / {int}s`, `VANNA / {int}s` (3 columnas iguales).
+   - Una fila por activo (`26 * scale`): nombre del activo y 3 celdas con **solo el porcentaje del bando dominante** (`AskColor` si domina Call, `BidColor` si domina Put, `DarkGray` si 50 %; `--` si no hay flujo; sufijo `⚡` si hay pico).
 5. **Barra de Estado Inferior (Footer Status Bar - SPEC-008)**:
-   - **Izquierda**: Configuración activa: `{ChartSymbol} → {GexUnderlying} · ATM {Strike}` (o `{ChartSymbol} · Tape Only` si `ShowOptionsRow == false`).
+   - **Izquierda (SPEC-024)**: barra de progreso de **% de confluencia general** (mitad izquierda): bando dominante CALLS si el promedio de `callRatio` de las métricas con flujo es `>= 0.5` (si no PUTS); el porcentaje es la participación media del bando dominante, pintado `0..100 %` con `AskColor`/`BidColor` y texto `{pct}% CALLS|PUTS` (o `⚡ CONFLUENCIA ALCISTA|BAJISTA ⚡` durante el destello). Con `ShowOptionsRow == false` muestra `{ChartSymbol} · Tape Only`.
    - **Derecha**: Salud TOS RTD: `● TOS ({TopicCount} top) · {sec:0.0}s` (Verde esmeralda), `▲ TOS ({TopicCount} top) · {sec:0}s` (Ámbar si > 45s), `● Syncing strikes...` (Naranja si suscribiendo), u `○ Reconnecting (2s)...` (Rojo si caído).
    - **Base**: Barrita inferior direccional de Delta (`2f * scale`).
    - **Fila 1 (Cinta)**: `DELTA / {HudDeltaInterval}s`, `VOL / {HudVelocityInterval}s`, `VOL / {HudVelocityInterval2}s`.
-   - **Fila 2 (Opciones, si `ShowOptionsRow`)**: `KINETIC / {KineticIntervalSeconds}s`, `DEX / {DexIntervalSeconds}s`, `VANNA / {VannaIntervalSeconds}s`.
+   - **Matriz (si `ShowOptionsRow`)**: encabezado `KINETIC / {KineticIntervalSeconds}s`, `DEX / {DexIntervalSeconds}s`, `VANNA / {VannaIntervalSeconds}s` y una fila por activo configurado.
 5. **Barra Inferior de Polaridad**:
    - Píldora inferior de `4 * scale` px de alto coloreada según el signo del Delta.
 
@@ -294,7 +302,10 @@ Definidos en [`VelocityHubIndicator.cs`](../VelocityHubIndicator.cs) y organizad
 | `2. Flujo de Cinta (Fila 1)` | `Intervalo Delta (s)` | `HudDeltaInterval` | `20` | `int` | `5` | Ventana Delta cinta (s) |
 | `2. Flujo de Cinta (Fila 1)` | `Intervalo Velocity 1 (s)` | `HudVelocityInterval` | `21` | `int` | `15` | Ventana Volumen 1 (s) |
 | `2. Flujo de Cinta (Fila 1)` | `Intervalo Velocity 2 (s)` | `HudVelocityInterval2` | `22` | `int` | `60` | Ventana Volumen 2 (s) |
-| `3. Opciones 0DTE (Fila 2)` | `Símbolo Subyacente` | `GexUnderlying` | `50` | `string` | `"SPX"` | Preset de `InstrumentPreset` |
+| `3. Opciones 0DTE (Fila 2)` | `Símbolo Subyacente` | `GexUnderlying` | `50` | `string` | `"SPX"` | Activo 1 (preset de `InstrumentPreset`) |
+| `3. Opciones 0DTE (Fila 2)` | `Activo 2 (opcional)` | `GexUnderlying2` | `55` | `string` | `"QQQ"` | Vacío = sin fila (SPEC-024) |
+| `3. Opciones 0DTE (Fila 2)` | `Activo 3 (opcional)` | `GexUnderlying3` | `56` | `string` | `"SPY"` | Vacío = sin fila (SPEC-024) |
+| `3. Opciones 0DTE (Fila 2)` | `Activo 4 (opcional)` | `GexUnderlying4` | `57` | `string` | `""` | Vacío = sin fila (SPEC-024) |
 | `3. Opciones 0DTE (Fila 2)` | `Intervalo KINETIC (s)` | `KineticIntervalSeconds` | `51` | `int` | `15` | Ventana KINETIC (s) |
 | `3. Opciones 0DTE (Fila 2)` | `Intervalo DEX (s)` | `DexIntervalSeconds` | `53` | `int` | `15` | Ventana DEX (s) |
 | `3. Opciones 0DTE (Fila 2)` | `Intervalo VANNA (s)` | `VannaIntervalSeconds` | `54` | `int` | `15` | Ventana VANNA (s) |
@@ -314,7 +325,7 @@ Definidos en [`VelocityHubIndicator.cs`](../VelocityHubIndicator.cs) y organizad
 | `4. Alertas y Sonido` | `Alertas: Destello Visual en HUD` | `EnableHudAlertFlash` | `97` | `bool` | `true` | Resalte dorado y 🔔 temporal |
 | `4. Tamaño y Posición del HUD` | `Escala` | `HudScale` | `110` | `double` | `0.70` | Rango `0.50` a `1.00` (paso `0.05`) |
 | `4. Tamaño y Posición del HUD` | `Ancho (Px)` | `HudWidth` | `111` | `int` | `480` | Ancho base en píxeles |
-| `4. Tamaño y Posición del HUD` | `Alto (Px)` | `HudHeight` | `112` | `int` | `150` | Alto base con 2 filas |
+| `4. Tamaño y Posición del HUD` | `Alto (Px)` | `HudHeight` | `112` | `int` | `150` | Alto base: la fila de cinta mide `HudHeight / 2`; la matriz suma `24 + 26 × N` activos (× escala) |
 | `4. Tamaño y Posición del HUD` | `Opacidad (0-100)` | `HudOpacity` | `113` | `int` | `85` | Rango `0.0` a `100.0` (paso `5.0`) |
 | `4. Tamaño y Posición del HUD` | `Margen X (Derecha)` | `HudMarginX` | `114` | `int` | `450` | Margen derecho en modo auto |
 | `4. Tamaño y Posición del HUD` | `Margen Y (Abajo)` | `HudMarginY` | `115` | `int` | `290` | Margen inferior en modo auto |
